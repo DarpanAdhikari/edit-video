@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Cutroom Studio (local)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <h1>Cutroom</h1>
+      <span class="badge" id="fname">Local Studio</span>
+    </div>
+
+    <div class="ratio-pills" id="ratioPills" title="Quick canvas aspect ratio">
+      <button type="button" class="sm" data-ratio="0x0">Orig</button>
+      <button type="button" class="sm" data-ratio="1920x1080">16:9</button>
+      <button type="button" class="sm" data-ratio="1080x1920">9:16</button>
+      <button type="button" class="sm" data-ratio="1080x1080">1:1</button>
+      <button type="button" class="sm" data-ratio="1080x1350">4:5</button>
+    </div>
+
+    <div class="sp"></div>
+
+    <button class="sm" id="undoBtn" disabled title="Undo (Ctrl+Z)">Undo</button>
+    <button class="sm" id="redoBtn" disabled title="Redo (Ctrl+Y)">Redo</button>
+    <button class="sm" id="reset" disabled>Reset</button>
+
+    <div class="export-pill" id="exportPill">
+      <span class="dim" id="exportStatus" hidden></span>
+      <progress id="prog" value="0" max="1" hidden></progress>
+      <a class="dl" id="dlLink" hidden>Download</a>
+    </div>
+    <button class="pri" id="export" disabled>Export video</button>
+  </header>
+
+  <div class="workspace" id="workspace">
+    <!-- Left Rail -->
+    <nav class="rail" id="rail">
+      <button type="button" class="rail-btn active" data-drawer="media" title="Media Assets">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>
+        <span>Media</span>
+      </button>
+      <button type="button" class="rail-btn" data-drawer="text" title="Text Overlays">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M12 6v14M8 20h8"/></svg>
+        <span>Text</span>
+      </button>
+      <button type="button" class="rail-btn" data-drawer="effects" title="Visual Effects & Looks">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M5 18l1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/></svg>
+        <span>Effects</span>
+      </button>
+      <button type="button" class="rail-btn" data-drawer="transitions" title="Transitions">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="8" height="14" rx="1"/><rect x="13" y="5" width="8" height="14" rx="1" opacity=".5"/><path d="M9 12h6"/></svg>
+        <span>Trans</span>
+      </button>
+      <button type="button" class="rail-btn" data-drawer="canvas" title="Canvas & Export Settings">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>Canvas</span>
+      </button>
+    </nav>
+
+    <!-- Collapsible Left Tool Drawer -->
+    <aside class="drawer" id="drawer">
+      <div class="drawer-pane" data-pane="media">
+        <div class="drawer-head">
+          <strong>Media Assets</strong>
+          <button class="pri sm" id="addAssetBtn">+ Import</button>
+        </div>
+        <div class="assets-grid" id="assetsList">
+          <div class="empty-hint dim">Drop video, image, or audio files anywhere, or click + Import.</div>
+        </div>
+      </div>
+
+      <div class="drawer-pane" data-pane="text" hidden>
+        <div class="drawer-head">
+          <strong>Text Overlays</strong>
+          <button class="pri sm" id="addTextBtn">+ Add</button>
+        </div>
+        <div class="preset-grid">
+          <button type="button" class="preset-card" data-txt-preset="title">
+            <strong style="font-size:15px">Center Title</strong>
+            <span class="dim">Large bold title</span>
+          </button>
+          <button type="button" class="preset-card" data-txt-preset="lower">
+            <strong>Lower Third</strong>
+            <span class="dim">Bottom caption box</span>
+          </button>
+          <button type="button" class="preset-card" data-txt-preset="tag">
+            <strong>Corner Tag</strong>
+            <span class="dim">Top-left watermark text</span>
+          </button>
+          <button type="button" class="preset-card" data-txt-preset="plain">
+            <strong>Clean Subtitle</strong>
+            <span class="dim">No background box</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-pane" data-pane="effects" hidden>
+        <div class="drawer-head">
+          <strong>Effects &amp; Motion</strong>
+          <button class="sm" id="clearFxBtn">Reset FX</button>
+        </div>
+        <div class="grp">
+          <div class="sec-lbl">Color Looks</div>
+          <div class="mini-grid">
+            <button type="button" class="preset-card" data-fx-look="none"><strong>Original</strong><span class="dim">No look</span></button>
+            <button type="button" class="preset-card" data-fx-look="vivid"><strong>Vivid</strong><span class="dim">Punchy color</span></button>
+            <button type="button" class="preset-card" data-fx-look="bw"><strong>Noir B&amp;W</strong><span class="dim">High contrast</span></button>
+            <button type="button" class="preset-card" data-fx-look="vintage"><strong>Vintage</strong><span class="dim">Warm sepia</span></button>
+            <button type="button" class="preset-card" data-fx-look="cinema"><strong>Cinema</strong><span class="dim">Cool teal</span></button>
+            <button type="button" class="preset-card" data-fx-look="invert"><strong>Invert</strong><span class="dim">Negative</span></button>
+          </div>
+          <div class="sec-lbl">Motion (Ken Burns)</div>
+          <div class="mini-grid">
+            <button type="button" class="preset-card" data-motion="none"><strong>Static</strong><span class="dim">No motion</span></button>
+            <button type="button" class="preset-card" data-motion="zoom_in"><strong>Zoom In</strong><span class="dim">Slow push</span></button>
+            <button type="button" class="preset-card" data-motion="zoom_out"><strong>Zoom Out</strong><span class="dim">Slow pull</span></button>
+            <button type="button" class="preset-card" data-motion="pan_left"><strong>Pan Left</strong><span class="dim">Slide view</span></button>
+            <button type="button" class="preset-card" data-motion="pan_right"><strong>Pan Right</strong><span class="dim">Slide view</span></button>
+          </div>
+          <div class="sec-lbl">Stylized Filters</div>
+          <div id="g-fx-drawer" class="grp-inner"></div>
+        </div>
+      </div>
+
+      <div class="drawer-pane" data-pane="transitions" hidden>
+        <div class="drawer-head">
+          <strong>Transitions</strong>
+          <button class="sm" id="clearTransBtn">Clear</button>
+        </div>
+        <div class="grp">
+          <label>Apply to
+            <select id="transTarget">
+              <option value="in">Entry (In)</option>
+              <option value="out">Exit (Out)</option>
+              <option value="both">Both In &amp; Out</option>
+              <option value="cross">Crossfade with previous clip</option>
+            </select>
+          </label>
+          <label>Duration <b id="transDurVal">0.6s</b>
+            <input type="range" id="transDur" min="0.2" max="2.0" step="0.1" value="0.6">
+          </label>
+          <div class="mini-grid" id="transGrid">
+            <button type="button" class="preset-card" data-trans="none"><strong>None</strong><span class="dim">Hard cut</span></button>
+            <button type="button" class="preset-card" data-trans="fade"><strong>Fade</strong><span class="dim">Smooth alpha</span></button>
+            <button type="button" class="preset-card" data-trans="fadeblack"><strong>Fade Black</strong><span class="dim">Dip to black</span></button>
+            <button type="button" class="preset-card" data-trans="dissolve"><strong>Dissolve</strong><span class="dim">Pixel blend</span></button>
+            <button type="button" class="preset-card" data-trans="wipeleft"><strong>Wipe Left</strong><span class="dim">Reveal wipe</span></button>
+            <button type="button" class="preset-card" data-trans="wiperight"><strong>Wipe Right</strong><span class="dim">Reveal wipe</span></button>
+            <button type="button" class="preset-card" data-trans="wipeup"><strong>Wipe Up</strong><span class="dim">Vertical wipe</span></button>
+            <button type="button" class="preset-card" data-trans="wipedown"><strong>Wipe Down</strong><span class="dim">Vertical wipe</span></button>
+            <button type="button" class="preset-card" data-trans="slideleft"><strong>Slide Left</strong><span class="dim">Push in/out</span></button>
+            <button type="button" class="preset-card" data-trans="slideright"><strong>Slide Right</strong><span class="dim">Push in/out</span></button>
+            <button type="button" class="preset-card" data-trans="slideup"><strong>Slide Up</strong><span class="dim">Vertical push</span></button>
+            <button type="button" class="preset-card" data-trans="slidedown"><strong>Slide Down</strong><span class="dim">Vertical push</span></button>
+            <button type="button" class="preset-card" data-trans="circleopen"><strong>Circle</strong><span class="dim">Iris reveal</span></button>
+            <button type="button" class="preset-card" data-trans="zoomin"><strong>Zoom In</strong><span class="dim">Scale reveal</span></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="drawer-pane" data-pane="canvas" hidden>
+        <div class="drawer-head">
+          <strong>Canvas &amp; Export</strong>
+        </div>
+        <div class="grp">
+          <label>Preset
+            <select id="preset">
+              <option value="0x0">Original size</option>
+              <option value="1920x1080">Landscape 1920×1080</option>
+              <option value="1280x720">Landscape 1280×720</option>
+              <option value="1080x1920">Vertical 1080×1920</option>
+              <option value="1080x1080">Square 1080×1080</option>
+              <option value="1080x1350">Portrait 1080×1350</option>
+              <option value="3840x2160">4K 3840×2160</option>
+            </select>
+          </label>
+          <div class="two">
+            <label>Width<input type="number" id="width" value="0" min="0" max="7680"></label>
+            <label>Height<input type="number" id="height" value="0" min="0" max="7680"></label>
+          </div>
+          <label>Background colour<input type="color" id="bg" value="#000000"></label>
+          <div class="two">
+            <label>Format
+              <select id="fmt">
+                <option value="mp4">MP4 (H.264)</option>
+                <option value="webm">WebM (VP9)</option>
+              </select>
+            </label>
+            <label>Quality
+              <select id="qual">
+                <option value="fast">Fastest</option>
+                <option value="balanced" selected>Balanced</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+          </div>
+          <label class="chk">
+            <input type="checkbox" id="ll" checked> Instant trim when single untouched clip
+          </label>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Stage -->
+    <section class="stage-col">
+      <div class="stage" id="stageWrap">
+        <div id="drop">
+          <div class="drop-title">Drop video, image, or audio files here</div>
+          <p class="dim">Build multi-track timelines with overlays, crops, and audio</p>
+          <button class="pri" id="pick">Choose media</button>
+          <p id="health" class="dim"></p>
+        </div>
+        <div id="canvas" hidden>
+          <div class="snap-guide x" id="guideX" hidden></div>
+          <div class="snap-guide y" id="guideY" hidden></div>
+        </div>
+      </div>
+
+      <div class="transport">
+        <button class="pri sm" id="playBtn" disabled>Play</button>
+        <button class="sm" id="stepBackBtn" disabled title="Step back 0.1s">◀</button>
+        <button class="sm" id="stepFwdBtn" disabled title="Step forward 0.1s">▶</button>
+        <span class="tl-time" id="timeReadout">0.0s / 0.0s</span>
+        <span class="sp"></span>
+        <span class="dim status-msg" id="msg">Ready</span>
+        <button class="sm" id="cropModeBtn" hidden>Visual crop</button>
+      </div>
+    </section>
+
+    <!-- Right Tabbed Inspector -->
+    <aside class="inspector">
+      <div class="insp-head">
+        <span id="inspTitle">Inspector</span>
+      </div>
+
+      <div class="insp-empty dim" id="inspEmpty">
+        Select any clip on the timeline or canvas to edit transform, crop, color, and audio.
+      </div>
+
+      <div id="clipInsp" hidden>
+        <div class="insp-tabs" id="inspTabs">
+          <button type="button" class="tab-btn active" data-tab="transform">Transform</button>
+          <button type="button" class="tab-btn" data-tab="crop">Crop</button>
+          <button type="button" class="tab-btn" data-tab="color">Color &amp; FX</button>
+          <button type="button" class="tab-btn" data-tab="audio">Time/Audio</button>
+          <button type="button" class="tab-btn" data-tab="text" hidden>Text</button>
+        </div>
+
+        <div class="insp-body">
+          <div class="tab-pane" data-tab-pane="transform">
+            <div class="grp">
+              <div class="seg">
+                <button type="button" data-layout="full">Full</button>
+                <button type="button" data-layout="center">Center</button>
+                <button type="button" data-layout="pip">PiP BR</button>
+                <button type="button" data-layout="logo">Logo TL</button>
+              </div>
+              <div id="g-box" class="grp-inner"></div>
+              <label>When shapes differ
+                <select id="fit">
+                  <option value="contain">Fit inside (preserve ratio)</option>
+                  <option value="cover">Fill box (crop excess)</option>
+                  <option value="stretch">Stretch to box</option>
+                </select>
+              </label>
+              <div class="seg">
+                <button type="button" id="rotL">Rot -90°</button>
+                <button type="button" id="rotR">Rot +90°</button>
+                <button type="button" id="fh">Flip H</button>
+                <button type="button" id="fv">Flip V</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-pane" data-tab-pane="crop" hidden>
+            <div class="grp">
+              <div class="row">
+                <button type="button" class="sm" id="cropModeBtnSide">Toggle visual crop</button>
+                <button type="button" class="sm" id="resetCropBtn">Reset crop</button>
+              </div>
+              <div id="g-crop" class="grp-inner"></div>
+            </div>
+          </div>
+
+          <div class="tab-pane" data-tab-pane="color" hidden>
+            <div class="grp">
+              <div class="two">
+                <label>Color Look
+                  <select id="fxPreset">
+                    <option value="none">None</option>
+                    <option value="vivid">Vivid</option>
+                    <option value="bw">Noir B&amp;W</option>
+                    <option value="vintage">Vintage</option>
+                    <option value="cinema">Cinema</option>
+                    <option value="invert">Invert</option>
+                  </select>
+                </label>
+                <label>Motion
+                  <select id="motion">
+                    <option value="none">Static</option>
+                    <option value="zoom_in">Zoom In</option>
+                    <option value="zoom_out">Zoom Out</option>
+                    <option value="pan_left">Pan Left</option>
+                    <option value="pan_right">Pan Right</option>
+                  </select>
+                </label>
+              </div>
+              <div id="g-col" class="grp-inner"></div>
+              <div class="sec-lbl">Clip Transitions</div>
+              <div class="two">
+                <label>Entry (In)
+                  <select id="transIn">
+                    <option value="none">None</option>
+                    <option value="fade">Fade</option>
+                    <option value="fadeblack">Fade Black</option>
+                    <option value="dissolve">Dissolve</option>
+                    <option value="wipeleft">Wipe Left</option>
+                    <option value="wiperight">Wipe Right</option>
+                    <option value="wipeup">Wipe Up</option>
+                    <option value="wipedown">Wipe Down</option>
+                    <option value="slideleft">Slide Left</option>
+                    <option value="slideright">Slide Right</option>
+                    <option value="slideup">Slide Up</option>
+                    <option value="slidedown">Slide Down</option>
+                    <option value="circleopen">Circle Open</option>
+                    <option value="zoomin">Zoom In</option>
+                  </select>
+                </label>
+                <label>In Dur (s)
+                  <input type="number" id="transInDur" step="0.1" min="0.1" max="3" value="0.6">
+                </label>
+              </div>
+              <div class="two">
+                <label>Exit (Out)
+                  <select id="transOut">
+                    <option value="none">None</option>
+                    <option value="fade">Fade</option>
+                    <option value="fadeblack">Fade Black</option>
+                    <option value="dissolve">Dissolve</option>
+                    <option value="wipeleft">Wipe Left</option>
+                    <option value="wiperight">Wipe Right</option>
+                    <option value="wipeup">Wipe Up</option>
+                    <option value="wipedown">Wipe Down</option>
+                    <option value="slideleft">Slide Left</option>
+                    <option value="slideright">Slide Right</option>
+                    <option value="slideup">Slide Up</option>
+                    <option value="slidedown">Slide Down</option>
+                    <option value="circleclose">Circle Close</option>
+                  </select>
+                </label>
+                <label>Out Dur (s)
+                  <input type="number" id="transOutDur" step="0.1" min="0.1" max="3" value="0.6">
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-pane" data-tab-pane="audio" hidden>
+            <div class="grp">
+              <div class="two">
+                <label>Start (s)<input type="number" id="cAt" step="0.1" min="0"></label>
+                <label id="cDurWrap">Duration (s)<input type="number" id="cDur" step="0.1" min="0.1"></label>
+              </div>
+              <div class="two" id="cTrimWrap">
+                <label>Source in (s)<input type="number" id="cIn" step="0.1" min="0"></label>
+                <label>Source out (s)<input type="number" id="cOut" step="0.1" min="0.1"></label>
+              </div>
+              <div class="row">
+                <button type="button" class="sm" id="jumpClipBtn">Jump playhead</button>
+                <button type="button" class="sm" id="atPlayheadBtn">Snap to playhead</button>
+              </div>
+              <div id="g-snd" class="grp-inner">
+                <label class="chk">
+                  <input type="checkbox" id="mute"> Remove / mute audio
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-pane" data-tab-pane="text" hidden>
+            <div class="grp">
+              <label>Text<textarea id="tx" rows="3"></textarea></label>
+              <label>Colour<input type="color" id="tco" value="#ffffff"></label>
+              <div id="g-txt" class="grp-inner"></div>
+              <label class="chk">
+                <input type="checkbox" id="tbg" checked> Dark box behind text
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Draggable Horizontal Splitter -->
+  <div class="splitter" id="splitter" title="Drag to resize timeline"></div>
+
+  <!-- Full-Width Bottom Multi-Track Timeline -->
+  <section class="timeline-pane" id="tl">
+    <div class="tl-bar">
+      <button class="sm" id="addTrackBtn">+ Track</button>
+      <button class="sm" id="addTextTlBtn">+ Text</button>
+      <span class="sep"></span>
+      <button class="sm" id="splitBtn" disabled title="Split at playhead (S)">Split</button>
+      <button class="sm" id="dupBtn" disabled>Duplicate</button>
+      <button class="sm" id="delBtn" disabled title="Delete (Del)">Delete</button>
+      <span class="sep"></span>
+      <button class="sm active" id="snapBtn" title="Toggle magnetic snapping">Snap: On</button>
+      <span class="sp"></span>
+      <label class="zoom-ctl">
+        Zoom <input type="range" id="tlZoom" min="20" max="160" value="60">
+      </label>
+    </div>
+
+    <div class="tl-scroll" id="tlScroll">
+      <div class="tl-inner" id="tlInner">
+        <div class="tl-ruler" id="tlRuler"></div>
+        <div id="tlTracks"></div>
+        <div class="playhead" id="playhead"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<input type="file" id="file" accept="video/*,image/*,audio/*" multiple hidden>
+<script src="/app.js"></script>
+</body>
+</html>

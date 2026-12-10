@@ -1,0 +1,684 @@
+"""Cutroom local server: FastAPI + FFmpeg. Run with run.bat (Windows) or run.sh (Mac/Linux)."""
+import json, os, re, shutil, subprocess, threading, uuid
+from pathlib import Path
+from typing import Optional
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+BASE = Path(__file__).parent
+WORK = BASE / "workspace"
+(WORK / "uploads").mkdir(parents=True, exist_ok=True)
+(WORK / "jobs").mkdir(exist_ok=True)
+FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("FFPROBE", "ffprobe")
+# libx264 (CPU, works everywhere). GPU options: h264_nvenc, h264_qsv, h264_videotoolbox
+ENCODER = os.environ.get("CUTROOM_ENCODER", "libx264")
+app = FastAPI(title="Cutroom")
+JOBS: dict = {}
+HEX32 = re.compile(r"[0-9a-f]{32}")
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMAGE_CODECS = {"png", "mjpeg", "webp", "bmp", "gif"}
+
+
+class Settings(BaseModel):
+    id: str
+    start: float = 0
+    end: Optional[float] = None
+    crop_x: float = 0
+    crop_y: float = 0
+    crop_w: float = 100
+    crop_h: float = 100
+    zoom: float = 100
+    rotate: int = 0
+    flip_h: bool = False
+    flip_v: bool = False
+    width: int = 0
+    height: int = 0
+    fit: str = "contain"
+    bg: str = "#000000"
+    brightness: float = 100
+    contrast: float = 100
+    saturation: float = 100
+    hue: float = 0
+    blur: float = 0
+    fade: float = 0
+    speed: float = 1
+    volume: float = 100
+    mute: bool = False
+    text: str = ""
+    text_size: float = 6
+    text_color: str = "#ffffff"
+    text_x: float = 50
+    text_y: float = 88
+    text_box: bool = True
+    format: str = "mp4"
+    quality: str = "balanced"
+    lossless_trim: bool = True
+
+
+class TimelineClip(BaseModel):
+    id: str = ""
+    asset_id: Optional[str] = None
+    kind: str = "video"  # video | image | audio | text
+    track: int = 0
+    at: float = 0.0
+    in_time: float = 0.0
+    out_time: Optional[float] = None
+    duration: float = 5.0
+    x: float = 0.0
+    y: float = 0.0
+    w: float = 100.0
+    h: float = 100.0
+    fit: str = "contain"
+    opacity: float = 100.0
+    crop_x: float = 0.0
+    crop_y: float = 0.0
+    crop_w: float = 100.0
+    crop_h: float = 100.0
+    zoom: float = 100.0
+    rotate: int = 0
+    flip_h: bool = False
+    flip_v: bool = False
+    brightness: float = 100.0
+    contrast: float = 100.0
+    saturation: float = 100.0
+    hue: float = 0.0
+    blur: float = 0.0
+    fade: float = 0.0
+    fx_preset: str = "none"
+    vignette: float = 0.0
+    grain: float = 0.0
+    sharpen: float = 0.0
+    pixelate: float = 0.0
+    motion: str = "none"
+    trans_in: str = "none"
+    trans_in_dur: float = 0.6
+    trans_out: str = "none"
+    trans_out_dur: float = 0.6
+    speed: float = 1.0
+    volume: float = 100.0
+    mute: bool = False
+    text: str = ""
+    text_size: float = 6.0
+    text_color: str = "#ffffff"
+    text_x: float = 50.0
+    text_y: float = 50.0
+    text_box: bool = True
+
+
+class TimelineProject(BaseModel):
+    clips: list[TimelineClip]
+    width: int = 0
+    height: int = 0
+    bg: str = "#000000"
+    fps: int = 30
+    format: str = "mp4"
+    quality: str = "balanced"
+    lossless_trim: bool = True
+    tracks_muted: list[int] = []
+    tracks_hidden: list[int] = []
+
+
+def probe(path: Path) -> dict:
+    """Inspect a media file (video, image, or audio) via ffprobe."""
+    r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise HTTPException(400, "That file is not a readable media file.")
+    info = json.loads(r.stdout)
+    streams = info.get("streams", [])
+    vs = [s for s in streams if s.get("codec_type") == "video"]
+    has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    dur = float(info.get("format", {}).get("duration", 0) or 0)
+    ext = path.suffix.lower()
+
+    if not vs:
+        if not has_audio:
+            raise HTTPException(400, "No video, image, or audio stream found in that file.")
+        return {"kind": "audio", "duration": dur, "width": 0, "height": 0, "has_audio": True}
+
+    v = vs[0]
+    w, h = int(v["width"]), int(v["height"])
+    rot = 0
+    for sd in v.get("side_data_list", []):
+        if "rotation" in sd:
+            rot = int(sd["rotation"])
+    rot = int(v.get("tags", {}).get("rotate", rot) or rot)
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+
+    is_image = ext in IMAGE_EXTS or (v.get("codec_name") in IMAGE_CODECS and not has_audio and dur <= 0.1)
+    if is_image:
+        return {"kind": "image", "duration": dur if dur > 0.1 else 5.0, "width": w, "height": h, "has_audio": False}
+    return {"kind": "video", "duration": dur, "width": w, "height": h, "has_audio": has_audio}
+
+
+def upload_path(vid: str) -> Path:
+    if not HEX32.fullmatch(vid):
+        raise HTTPException(400, "Bad id")
+    found = list((WORK / "uploads").glob(vid + ".*"))
+    if not found:
+        raise HTTPException(404, "Asset not found. Upload it again.")
+    return found[0]
+
+
+def even(n: float) -> int:
+    return max(2, int(round(n)) // 2 * 2)
+
+
+def esc_path(p: str) -> str:
+    return p.replace("\\", "/").replace(":", "\\:")
+
+
+def find_font() -> Optional[str]:
+    for p in ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+              "/Library/Fonts/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"]:
+        if Path(p).exists():
+            return p
+    return None
+
+
+def atempo(sp: float) -> str:
+    parts = []
+    while sp > 2:
+        parts.append("atempo=2.0"); sp /= 2
+    while sp < 0.5:
+        parts.append("atempo=0.5"); sp *= 2
+    parts.append(f"atempo={sp:.4f}")
+    return ",".join(parts)
+
+
+def encode_args(ext: str, quality: str, has_audio: bool) -> list[str]:
+    """Build video/audio codec flags shared by single-clip and timeline exports."""
+    preset, crf = {"fast": ("ultrafast", 27), "balanced": ("veryfast", 23), "high": ("medium", 19)}.get(quality, ("veryfast", 23))
+    cmd = []
+    if ext == "webm":
+        cmd += ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", str(crf + 8), "-row-mt", "1", "-cpu-used", "5", "-deadline", "good"]
+        cmd += ["-c:a", "libopus"] if has_audio else ["-an"]
+    else:
+        if ENCODER == "libx264":
+            cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(crf)]
+        elif ENCODER == "h264_nvenc":
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf)]
+        elif ENCODER == "h264_qsv":
+            cmd += ["-c:v", "h264_qsv", "-global_quality", str(crf)]
+        else:
+            cmd += ["-c:v", ENCODER, "-b:v", "8M"]
+        cmd += ["-pix_fmt", "yuv420p"]
+        cmd += ["-c:a", "aac", "-b:a", "160k"] if has_audio else ["-an"]
+        cmd += ["-movflags", "+faststart"]
+    return cmd
+
+
+def clip_spatial_filters(s, src_w: float, src_h: float) -> tuple[list[str], float, float, bool]:
+    """Return crop, rotate, flip, and color/blur filters plus resulting pixel size."""
+    vf = []
+    cx, cy = max(0.0, s.crop_x / 100), max(0.0, s.crop_y / 100)
+    cw, ch = min(max(0.05, s.crop_w / 100), 1 - cx), min(max(0.05, s.crop_h / 100), 1 - cy)
+    z = max(1.0, s.zoom / 100)
+    cropped = (cw, ch, cx, cy) != (1, 1, 0, 0) or z > 1
+    px_w, px_h = src_w, src_h
+    if cropped:
+        w, h = cw / z, ch / z
+        x, y = cx + cw * (1 - 1 / z) / 2, cy + ch * (1 - 1 / z) / 2
+        vf.append(f"crop=trunc(iw*{w:.5f}/2)*2:trunc(ih*{h:.5f}/2)*2:iw*{x:.5f}:ih*{y:.5f}")
+        px_w, px_h = px_w * w, px_h * h
+    rot = s.rotate % 360
+    vf += {0: [], 90: ["transpose=1"], 180: ["hflip", "vflip"], 270: ["transpose=2"]}.get(rot, [])
+    if rot in (90, 270):
+        px_w, px_h = px_h, px_w
+    if s.flip_h:
+        vf.append("hflip")
+    if s.flip_v:
+        vf.append("vflip")
+    if (s.brightness, s.contrast, s.saturation) != (100, 100, 100):
+        vf.append(f"eq=brightness={(s.brightness - 100) / 100 * 0.4:.3f}:contrast={s.contrast / 100:.3f}:saturation={s.saturation / 100:.3f}")
+    if s.hue:
+        vf.append(f"hue=h={s.hue:.1f}")
+    if s.blur > 0:
+        vf.append(f"gblur=sigma={s.blur:.1f}")
+    fx = getattr(s, "fx_preset", "none")
+    if fx == "vivid":
+        vf.append("eq=contrast=1.18:saturation=1.42:brightness=0.02")
+    elif fx == "bw":
+        vf.append("hue=s=0,eq=contrast=1.25")
+    elif fx == "vintage":
+        vf.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=contrast=1.08")
+    elif fx == "cinema":
+        vf.append("colorbalance=rs=-.08:gs=.02:bs=.12:rh=.08:gh=.02:bh=-.06,eq=contrast=1.12:saturation=1.1")
+    elif fx == "invert":
+        vf.append("negate")
+    if getattr(s, "sharpen", 0) > 0:
+        vf.append(f"unsharp=5:5:{s.sharpen / 50:.2f}:5:5:0")
+    if getattr(s, "vignette", 0) > 0:
+        vf.append(f"vignette=angle={0.25 + 0.65 * min(100.0, s.vignette) / 100:.3f}")
+    if getattr(s, "grain", 0) > 0:
+        vf.append(f"noise=alls={max(1, int(min(100.0, s.grain) * 0.35))}:allf=t+u")
+    return vf, max(2.0, px_w), max(2.0, px_h), cropped
+
+
+def drawtext_filter(text: str, text_file: Path, W: int, H: int, size_pct: float, color: str,
+                    x_pct: float, y_pct: float, box: bool, enable: Optional[str] = None,
+                    alpha_expr: Optional[str] = None) -> str:
+    """Write text file and build a safe FFmpeg drawtext filter string."""
+    text_file.write_text(text.strip(), encoding="utf-8")
+    fs = max(8, int(H * size_pct / 100))
+    dt = (f"drawtext=textfile={text_file.name}:fontcolor=0x{color.lstrip('#')[:6]}:fontsize={fs}"
+          f":x={W * x_pct / 100:.1f}-text_w/2:y={H * y_pct / 100:.1f}-text_h/2")
+    if box:
+        dt += f":box=1:boxcolor=black@0.55:boxborderw={max(4, fs // 4)}"
+    font = find_font()
+    if font:
+        dt += f":fontfile='{esc_path(font)}'"
+    if alpha_expr:
+        dt += f":alpha='{alpha_expr}'"
+    if enable:
+        dt += f":enable='{enable}'"
+    return dt
+
+
+def build_cmd(s: Settings, meta: dict, src: Path, dst: Path, jobdir: Path):
+    start = max(0.0, s.start)
+    end = min(s.end or meta["duration"], meta["duration"])
+    dur_in = max(0.1, end - start)
+    sp = max(0.25, min(4.0, s.speed))
+    out_dur = dur_in / sp
+    head = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats",
+            "-ss", f"{start:.3f}", "-t", f"{dur_in:.3f}", "-i", str(src)]
+    ext = "webm" if s.format == "webm" else "mp4"
+
+    vf, px_w, px_h, cropped = clip_spatial_filters(s, meta["width"], meta["height"])
+    untouched = (not cropped and s.rotate % 360 == 0 and not s.flip_h and not s.flip_v and not s.width and not s.height
+                 and sp == 1 and s.volume == 100 and not s.mute and s.brightness == 100 and s.contrast == 100
+                 and s.saturation == 100 and s.hue == 0 and s.blur == 0 and s.fade == 0 and not s.text.strip())
+    if untouched and s.lossless_trim and ext == "mp4":
+        return head + ["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(dst)], out_dur, "copy"
+
+    if s.width and s.height:
+        W, H = even(s.width), even(s.height)
+    else:
+        k = min(1.0, 1920 / max(px_w, px_h))
+        W, H = even(px_w * k), even(px_h * k)
+    bg = "0x" + s.bg.lstrip("#")[:6]
+    if s.fit == "stretch":
+        vf.append(f"scale={W}:{H}")
+    elif s.fit == "cover":
+        vf.append(f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}")
+    else:
+        vf.append(f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color={bg}")
+    vf.append("setsar=1")
+    if sp != 1:
+        vf.append(f"setpts=PTS/{sp}")
+    f = max(0.0, min(s.fade, out_dur / 2))
+    if f > 0:
+        vf.append(f"fade=t=in:st=0:d={f:.2f},fade=t=out:st={out_dur - f:.2f}:d={f:.2f}")
+    if s.text.strip():
+        vf.append(drawtext_filter(s.text, jobdir / "text.txt", W, H, s.text_size, s.text_color, s.text_x, s.text_y, s.text_box))
+
+    cmd = head + ["-vf", ",".join(vf)]
+    use_audio = meta["has_audio"] and not s.mute
+    if use_audio:
+        af = []
+        if sp != 1:
+            af.append(atempo(sp))
+        if s.volume != 100:
+            af.append(f"volume={s.volume / 100:.2f}")
+        if f > 0:
+            af.append(f"afade=t=in:st=0:d={f:.2f},afade=t=out:st={out_dur - f:.2f}:d={f:.2f}")
+        if af:
+            cmd += ["-af", ",".join(af)]
+    cmd += encode_args(ext, s.quality, use_audio)
+    return cmd + [str(dst)], out_dur, "encode"
+
+
+def is_single_lossless_clip(p: TimelineProject, resolved: list[dict]) -> bool:
+    if len(resolved) != 1 or not p.lossless_trim or p.format == "webm" or p.width or p.height:
+        return False
+    item = resolved[0]
+    c: TimelineClip = item["clip"]
+    if c.kind != "video" or c.at > 0.01 or c.x != 0 or c.y != 0 or c.w != 100 or c.h != 100 or c.opacity != 100:
+        return False
+    return (c.crop_x == 0 and c.crop_y == 0 and c.crop_w == 100 and c.crop_h == 100 and c.zoom == 100
+            and c.rotate % 360 == 0 and not c.flip_h and not c.flip_v and c.speed == 1
+            and c.volume == 100 and not c.mute and c.brightness == 100 and c.contrast == 100
+            and c.saturation == 100 and c.hue == 0 and c.blur == 0 and c.fade == 0
+            and c.fx_preset == "none" and c.vignette == 0 and c.grain == 0 and c.sharpen == 0
+            and c.pixelate == 0 and c.motion == "none" and c.trans_in == "none" and c.trans_out == "none")
+
+
+XFADE_IN = {"fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright", "slideup", "slidedown", "circleopen", "zoomin", "dissolve"}
+XFADE_OUT = {"fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright", "slideup", "slidedown", "circleclose", "dissolve"}
+
+
+def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
+    """Build an FFmpeg filter_complex command for a multi-track timeline project."""
+    hidden = set(p.tracks_hidden)
+    muted_tracks = set(p.tracks_muted)
+    resolved = []
+    for idx, c in enumerate(p.clips):
+        is_vis = c.kind in ("video", "image", "text") and c.track not in hidden
+        is_aud = c.kind in ("video", "audio") and not c.mute and c.track not in muted_tracks
+        if not is_vis and not is_aud:
+            continue
+        if c.kind == "text":
+            if not c.text.strip():
+                continue
+            dur = max(0.1, c.duration)
+            resolved.append({"idx": idx, "clip": c, "src": None, "meta": None, "in_t": 0.0,
+                             "src_dur": dur, "out_dur": dur, "vis": is_vis, "aud": False})
+            continue
+        if not c.asset_id:
+            raise HTTPException(400, f"Clip {idx} missing asset_id")
+        src = upload_path(c.asset_id)
+        meta = probe(src)
+        if c.kind == "image" or meta["kind"] == "image":
+            dur = max(0.1, c.duration)
+            resolved.append({"idx": idx, "clip": c, "src": src, "meta": meta, "in_t": 0.0,
+                             "src_dur": dur, "out_dur": dur, "vis": is_vis, "aud": False})
+        else:
+            in_t = max(0.0, c.in_time)
+            out_t = min(c.out_time if c.out_time is not None else meta["duration"], meta["duration"])
+            src_dur = max(0.1, out_t - in_t)
+            sp = max(0.25, min(4.0, c.speed))
+            out_dur = src_dur / sp
+            resolved.append({"idx": idx, "clip": c, "src": src, "meta": meta, "in_t": in_t,
+                             "src_dur": src_dur, "out_dur": out_dur,
+                             "vis": is_vis and meta["kind"] == "video",
+                             "aud": is_aud and meta["has_audio"]})
+
+    if not resolved:
+        raise HTTPException(400, "Timeline has no active clips to export.")
+
+    if is_single_lossless_clip(p, resolved):
+        it = resolved[0]
+        c = it["clip"]
+        s = Settings(id=c.asset_id, start=it["in_t"], end=it["in_t"] + it["src_dur"],
+                     format=p.format, quality=p.quality, lossless_trim=True)
+        return build_cmd(s, it["meta"], it["src"], dst, jobdir)
+
+    # Sort visual items bottom-to-top by track, then start time, then original order
+    resolved.sort(key=lambda r: (r["clip"].track, r["clip"].at, r["idx"]))
+    total_dur = max(max(0.0, r["clip"].at) + r["out_dur"] for r in resolved)
+    total_dur = max(0.1, total_dur)
+    fps = max(15, min(60, p.fps or 30))
+
+    # Canvas size
+    if p.width and p.height:
+        W, H = even(p.width), even(p.height)
+    else:
+        first_vis = next((r for r in resolved if r["vis"] and r["meta"]), None)
+        if first_vis:
+            _, px_w, px_h, _ = clip_spatial_filters(first_vis["clip"], first_vis["meta"]["width"], first_vis["meta"]["height"])
+            k = min(1.0, 1920 / max(px_w, px_h))
+            W, H = even(px_w * k), even(px_h * k)
+        else:
+            W, H = 1280, 720
+
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
+    input_idx = {}
+    next_in = 0
+    for r in resolved:
+        if r["src"] is None:
+            continue
+        c = r["clip"]
+        if c.kind == "image" or (r["meta"] and r["meta"]["kind"] == "image"):
+            cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{r['out_dur']:.3f}", "-i", str(r["src"])]
+        else:
+            cmd += ["-ss", f"{r['in_t']:.3f}", "-t", f"{r['src_dur']:.3f}", "-i", str(r["src"])]
+        input_idx[r["idx"]] = next_in
+        next_in += 1
+
+    bg = "0x" + p.bg.lstrip("#")[:6]
+    fc = [f"color=c={bg}:s={W}x{H}:d={total_dur:.3f}:r={fps},format=rgba,settb=1/{fps}[v0]"]
+    v_cur = "v0"
+    v_step = 0
+    a_labels = []
+
+    for r in resolved:
+        c: TimelineClip = r["clip"]
+        at = max(0.0, c.at)
+        dur = r["out_dur"]
+        end_t = at + dur
+
+        # Compute transition durations (clamped so in + out <= dur - 0.05)
+        d_in = min(max(0.05, c.trans_in_dur), dur * 0.48) if c.trans_in != "none" else 0.0
+        d_out = min(max(0.05, c.trans_out_dur), dur * 0.48) if c.trans_out != "none" else 0.0
+        if c.fade > 0:
+            if d_in == 0:
+                d_in = min(c.fade, dur * 0.48)
+            if d_out == 0:
+                d_out = min(c.fade, dur * 0.48)
+
+        if r["vis"] and c.kind == "text":
+            v_step += 1
+            v_next = f"v{v_step}"
+            alpha_expr = None
+            if d_in > 0 or d_out > 0:
+                in_part = f"if(lt(t-{at:.3f},{d_in:.3f}),(t-{at:.3f})/{d_in:.3f}," if d_in > 0 else ""
+                out_part = f"if(gt(t-{at:.3f},{dur - d_out:.3f}),({end_t:.3f}-t)/{d_out:.3f},1)" if d_out > 0 else "1"
+                alpha_expr = (in_part + out_part + (")" if d_in > 0 else ""))
+            dt = drawtext_filter(c.text, jobdir / f"text_{r['idx']}.txt", W, H, c.text_size, c.text_color,
+                                 c.text_x, c.text_y, c.text_box, enable=f"between(t,{at:.3f},{end_t:.3f})",
+                                 alpha_expr=alpha_expr)
+            fc.append(f"[{v_cur}]{dt}[{v_next}]")
+            v_cur = v_next
+            continue
+
+        if r["vis"] and r["meta"]:
+            in_i = input_idx[r["idx"]]
+            vf, _, _, _ = clip_spatial_filters(c, r["meta"]["width"], r["meta"]["height"])
+            sp = max(0.25, min(4.0, c.speed))
+            is_img = c.kind == "image" or r["meta"]["kind"] == "image"
+            if not is_img:
+                vf.insert(0, "setpts=PTS-STARTPTS" if sp == 1 else f"setpts=(PTS-STARTPTS)/{sp:.4f}")
+                vf.append(f"fps={fps}")
+            else:
+                vf.append("setpts=PTS-STARTPTS")
+            box_w = even(max(2, W * max(1.0, c.w) / 100))
+            box_h = even(max(2, H * max(1.0, c.h) / 100))
+            pos_x = int(round(W * c.x / 100))
+            pos_y = int(round(H * c.y / 100))
+            vf.append("format=rgba")
+            if c.fit == "stretch":
+                vf.append(f"scale={box_w}:{box_h}")
+            elif c.fit == "cover":
+                vf.append(f"scale={box_w}:{box_h}:force_original_aspect_ratio=increase,crop={box_w}:{box_h}")
+            else:
+                vf.append(f"scale={box_w}:{box_h}:force_original_aspect_ratio=decrease,"
+                          f"pad={box_w}:{box_h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000")
+            vf.append("setsar=1")
+
+            if c.pixelate > 0:
+                bs = max(2, int(round(2 + min(100.0, c.pixelate) / 100 * 28)))
+                vf.append(f"scale=max(2\\,trunc(iw/{bs}/2)*2):max(2\\,trunc(ih/{bs}/2)*2):flags=neighbor,"
+                          f"scale={box_w}:{box_h}:flags=neighbor")
+
+            if c.motion == "zoom_in":
+                vf.append(f"scale=w='trunc({box_w}*(1+0.18*min(1,t/{dur:.3f}))/2)*2':"
+                          f"h='trunc({box_h}*(1+0.18*min(1,t/{dur:.3f}))/2)*2':eval=frame,"
+                          f"crop={box_w}:{box_h}:(iw-{box_w})/2:(ih-{box_h})/2")
+            elif c.motion == "zoom_out":
+                vf.append(f"scale=w='trunc({box_w}*(1.18-0.18*min(1,t/{dur:.3f}))/2)*2':"
+                          f"h='trunc({box_h}*(1.18-0.18*min(1,t/{dur:.3f}))/2)*2':eval=frame,"
+                          f"crop={box_w}:{box_h}:(iw-{box_w})/2:(ih-{box_h})/2")
+            elif c.motion == "pan_left":
+                pw, ph = even(box_w * 1.18), even(box_h * 1.18)
+                vf.append(f"scale={pw}:{ph},crop={box_w}:{box_h}:'(iw-{box_w})*(1-min(1,t/{dur:.3f}))':'(ih-{box_h})/2'")
+            elif c.motion == "pan_right":
+                pw, ph = even(box_w * 1.18), even(box_h * 1.18)
+                vf.append(f"scale={pw}:{ph},crop={box_w}:{box_h}:'(iw-{box_w})*min(1,t/{dur:.3f})':'(ih-{box_h})/2'")
+
+            if c.opacity < 100:
+                op = max(0.0, min(1.0, c.opacity / 100))
+                vf.append(f"colorchannelmixer=aa={op:.3f}")
+
+            # Handle fadeblack / plain fade vs xfade transitions
+            if c.trans_in == "fadeblack" and d_in > 0.04:
+                vf.append(f"fade=t=in:st=0:d={d_in:.3f}")
+            elif c.trans_in == "none" and c.fade > 0:
+                f_in = max(0.0, min(c.fade, dur / 2))
+                if f_in > 0.04:
+                    vf.append(f"fade=t=in:st=0:d={f_in:.2f}:alpha=1")
+
+            if c.trans_out == "fadeblack" and d_out > 0.04:
+                vf.append(f"fade=t=out:st={dur - d_out:.3f}:d={d_out:.3f}")
+            elif c.trans_out == "none" and c.fade > 0:
+                f_out = max(0.0, min(c.fade, dur / 2))
+                if f_out > 0.04:
+                    vf.append(f"fade=t=out:st={dur - f_out:.2f}:d={f_out:.2f}:alpha=1")
+
+            vf.append(f"settb=1/{fps}")
+            c_lbl = f"c{r['idx']}"
+            fc.append(f"[{in_i}:v]{','.join(vf)}[{c_lbl}]")
+
+            if c.trans_in in XFADE_IN and d_in > 0.04:
+                tin_lbl = f"tin_{r['idx']}"
+                next_lbl = f"{c_lbl}_in"
+                fc.append(f"color=c=0x00000000:s={box_w}x{box_h}:d={d_in:.3f}:r={fps},format=rgba,settb=1/{fps}[{tin_lbl}]")
+                fc.append(f"[{tin_lbl}][{c_lbl}]xfade=transition={c.trans_in}:duration={d_in:.3f}:offset=0.0[{next_lbl}]")
+                c_lbl = next_lbl
+
+            if c.trans_out in XFADE_OUT and d_out > 0.04:
+                tout_lbl = f"tout_{r['idx']}"
+                next_lbl = f"{c_lbl}_out"
+                fc.append(f"color=c=0x00000000:s={box_w}x{box_h}:d={d_out:.3f}:r={fps},format=rgba,settb=1/{fps}[{tout_lbl}]")
+                fc.append(f"[{c_lbl}][{tout_lbl}]xfade=transition={c.trans_out}:duration={d_out:.3f}:offset={dur - d_out:.3f}[{next_lbl}]")
+                c_lbl = next_lbl
+
+            if at > 0:
+                shifted = f"{c_lbl}_at"
+                fc.append(f"[{c_lbl}]setpts=PTS+{at:.3f}/TB[{shifted}]")
+                c_lbl = shifted
+
+            v_step += 1
+            v_next = f"v{v_step}"
+            fc.append(f"[{v_cur}][{c_lbl}]overlay=x={pos_x}:y={pos_y}:enable='between(t,{at:.3f},{end_t:.3f})':eof_action=pass[{v_next}]")
+            v_cur = v_next
+
+        if r["aud"]:
+            in_i = input_idx[r["idx"]]
+            sp = max(0.25, min(4.0, c.speed))
+            af = ["asetpts=PTS-STARTPTS"]
+            if sp != 1:
+                af.append(atempo(sp))
+            if c.volume != 100:
+                af.append(f"volume={c.volume / 100:.2f}")
+            if d_in > 0.04:
+                af.append(f"afade=t=in:st=0:d={d_in:.3f}")
+            if d_out > 0.04:
+                af.append(f"afade=t=out:st={dur - d_out:.3f}:d={d_out:.3f}")
+            af.append("aformat=sample_rates=44100:channel_layouts=stereo")
+            if at > 0:
+                ms = int(round(at * 1000))
+                af.append(f"adelay={ms}:all=1")
+            a_lbl = f"a{r['idx']}"
+            fc.append(f"[{in_i}:a]{','.join(af)}[{a_lbl}]")
+            a_labels.append(f"[{a_lbl}]")
+
+    fc.append(f"[{v_cur}]format=yuv420p[vout]")
+    maps = ["-map", "[vout]"]
+    if len(a_labels) == 1:
+        maps += ["-map", a_labels[0]]
+    elif len(a_labels) > 1:
+        fc.append(f"{''.join(a_labels)}amix=inputs={len(a_labels)}:duration=longest:normalize=0:dropout_transition=0[aout]")
+        maps += ["-map", "[aout]"]
+
+    ext = "webm" if p.format == "webm" else "mp4"
+    cmd += ["-filter_complex", ";".join(fc)] + maps + ["-t", f"{total_dur:.3f}"] + encode_args(ext, p.quality, bool(a_labels))
+    return cmd + [str(dst)], total_dur, "timeline"
+
+
+def run_job(job_id: str, builder, ext: str, name: str):
+    job = JOBS[job_id]
+    jobdir = WORK / "jobs" / job_id
+    jobdir.mkdir(exist_ok=True)
+    dst = jobdir / f"output.{ext}"
+    try:
+        cmd, out_dur, mode = builder(dst, jobdir)
+        job["mode"] = mode
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=jobdir)
+        log = []
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("out_time_us="):
+                try:
+                    job["progress"] = min(0.99, int(line.split("=")[1]) / 1e6 / max(0.1, out_dur))
+                except ValueError:
+                    pass
+            elif not re.fullmatch(r"[a-z_0-9]+=\S*", line):
+                log.append(line)
+        if proc.wait() != 0 or not dst.exists():
+            raise RuntimeError("\n".join(log[-8:]) or "FFmpeg failed")
+        job.update(status="done", progress=1.0, file=str(dst), filename=f"{name}-edited.{ext}")
+    except Exception as e:
+        job.update(status="error", error=str(e))
+
+
+@app.get("/api/health")
+def health():
+    return {"ffmpeg": bool(shutil.which(FFMPEG)), "ffprobe": bool(shutil.which(FFPROBE)), "encoder": ENCODER}
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...)):
+    aid = uuid.uuid4().hex
+    ext = Path(file.filename or "video.mp4").suffix.lower()[:8] or ".mp4"
+    path = WORK / "uploads" / f"{aid}{ext}"
+    with open(path, "wb") as out:
+        while chunk := await file.read(1 << 20):
+            out.write(chunk)
+    try:
+        meta = probe(path)
+    except HTTPException:
+        path.unlink(missing_ok=True)
+        raise
+    return {"id": aid, "name": Path(file.filename or "asset").stem, "url": f"/api/asset/{aid}", **meta}
+
+
+@app.get("/api/video/{vid}")
+@app.get("/api/asset/{vid}")
+def asset_file(vid: str):
+    return FileResponse(upload_path(vid))
+
+
+@app.post("/api/export")
+async def export(request: Request):
+    data = await request.json()
+    job_id = uuid.uuid4().hex
+    JOBS[job_id] = {"status": "running", "progress": 0.0}
+    if "clips" in data:
+        proj = TimelineProject(**data)
+        ext = "webm" if proj.format == "webm" else "mp4"
+        builder = lambda dst, jobdir: build_timeline_cmd(proj, dst, jobdir)
+        name = "timeline"
+    else:
+        s = Settings(**data)
+        src = upload_path(s.id)
+        meta = probe(src)
+        ext = "webm" if s.format == "webm" else "mp4"
+        builder = lambda dst, jobdir: build_cmd(s, meta, src, dst, jobdir)
+        name = "video"
+    threading.Thread(target=run_job, args=(job_id, builder, ext, name), daemon=True).start()
+    return {"job": job_id}
+
+
+@app.get("/api/job/{job_id}")
+def job(job_id: str):
+    j = JOBS.get(job_id)
+    if not j:
+        raise HTTPException(404, "Unknown job")
+    return {k: j[k] for k in ("status", "progress", "error", "mode") if k in j}
+
+
+@app.get("/api/download/{job_id}")
+def download(job_id: str):
+    j = JOBS.get(job_id)
+    if not j or j.get("status") != "done":
+        raise HTTPException(404, "Not ready")
+    return FileResponse(j["file"], filename=j["filename"])
+
+
+app.mount("/", StaticFiles(directory=BASE / "static", html=True), name="static")
