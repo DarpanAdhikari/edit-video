@@ -45,9 +45,15 @@ Windows example: `set CUTROOM_ENCODER=h264_nvenc` then `run.bat` from the same w
 - `app.py`: server, room storage, and FFmpeg command builder (the `build_cmd` function is where each edit becomes an FFmpeg filter)
 - `static/index.html`: the editor page
 - `requirements.txt`, `run.bat`, `run.sh`, `share.sh`
+- `LICENSE`: MIT license terms
 
 ## Notes
 - The preview shows crop, rotation, flips and colour. Size, text, speed and fades appear in the exported file.
 - Some formats (MOV, MKV, certain codecs) may not preview in the browser but still export.
 - Text overlay uses a system font (Arial on Windows/Mac, DejaVu on Linux).
 - Instant trim cuts at the nearest earlier keyframe, so the start can be a little early. Untick "Instant trim" for frame-accurate cuts (slower, re-encodes).
+
+## License
+Copyright (c) 2026 darpanadhikari.com.np
+
+Released under the [MIT License](LICENSE). You may use, copy, modify, merge, publish, distribute, sublicense, and sell copies of this software, provided the copyright notice and license text stay included. The software comes with no warranty.

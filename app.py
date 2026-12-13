@@ -1,3 +1,5 @@
+# Copyright (c) 2026 darpanadhikari.com.np
+# MIT License — see the LICENSE file.
 """Cutroom local server: FastAPI + FFmpeg. Run with run.bat (Windows) or run.sh (Mac/Linux)."""
 import asyncio, json, os, re, secrets, shutil, subprocess, threading, time, uuid
 from pathlib import Path

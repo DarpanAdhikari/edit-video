@@ -1,3 +1,5 @@
+// Copyright (c) 2026 darpanadhikari.com.np
+// MIT License — see the LICENSE file.
 const $ = id => document.getElementById(id);
 
 const SL = {
