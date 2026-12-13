@@ -14,7 +14,21 @@ A video editor that runs on your own PC. The page is a simple editor; the heavy 
 - Mac/Linux: `./run.sh`
 
 Your browser opens at http://127.0.0.1:8000. Drop a video, edit, press Export, then Download.
-The server only listens on your own computer, and files stay in the `workspace` folder (delete it any time to free space).
+The server only listens on your own computer unless you set `CUTROOM_HOST`, and files stay in the `workspace` folder (delete it any time to free space).
+
+## Share a room (edit together)
+The first file you upload creates a room automatically and changes the address bar to `?room=xxxxxxxx`. Click the **Room** button in the header to copy that link.
+
+Anyone who opens the link gets the same assets and timeline in their browser. Changes autosave and appear for everyone within a second or two, so two people can work on the same project from different machines. Each editor gets their own undo history; simultaneous edits to different clips are merged, and edits to the same clip resolve last-save-wins. Anyone with the link can edit — there are no accounts or passwords.
+
+Rooms live in `workspace/rooms/<id>/` (`project.json` plus the room's uploads). Delete that folder to remove a room.
+
+### Over the internet
+Keep Cutroom running, then in another terminal run `./share.sh` (uses [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) or [ngrok](https://ngrok.com/download) if installed). It prints a temporary public `https://…` URL:
+1. Open that public URL, upload or open your room there.
+2. Copy the Room link and send it to the other editor.
+
+The quick-tunnel URL changes every time you restart the tunnel, so send the latest link. For a permanent URL, deploy on a small server/VPS and start with `CUTROOM_HOST=0.0.0.0 ./run.sh`, behind HTTPS (e.g. Caddy or nginx).
 
 ## Features
 Trim, crop, zoom, resize to presets or custom sizes, rotate, flip, speed (0.25x to 4x), volume, remove audio, brightness/contrast/saturation/hue/blur, fade in/out, text overlay, MP4 or WebM output, and an instant lossless trim (no re-encoding) when trimming is the only change.
@@ -28,9 +42,9 @@ Set an environment variable before running:
 Windows example: `set CUTROOM_ENCODER=h264_nvenc` then `run.bat` from the same window.
 
 ## Files
-- `app.py`: server and FFmpeg command builder (the `build_cmd` function is where each edit becomes an FFmpeg filter)
+- `app.py`: server, room storage, and FFmpeg command builder (the `build_cmd` function is where each edit becomes an FFmpeg filter)
 - `static/index.html`: the editor page
-- `requirements.txt`, `run.bat`, `run.sh`
+- `requirements.txt`, `run.bat`, `run.sh`, `share.sh`
 
 ## Notes
 - The preview shows crop, rotation, flips and colour. Size, text, speed and fades appear in the exported file.

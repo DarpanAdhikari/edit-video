@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <title>Cutroom Studio (local)</title>
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=2">
 </head>
 <body>
 <div class="app">
@@ -13,6 +13,9 @@
       <h1>Cutroom</h1>
       <span class="badge" id="fname">Local Studio</span>
     </div>
+
+    <button class="badge room-btn" id="roomBtn" hidden title="Copy room link">Room</button>
+    <span class="badge sync-state" id="syncState" hidden></span>
 
     <div class="ratio-pills" id="ratioPills" title="Quick canvas aspect ratio">
       <button type="button" class="sm" data-ratio="0x0">Orig</button>
@@ -427,6 +430,6 @@
 </div>
 
 <input type="file" id="file" accept="video/*,image/*,audio/*" multiple hidden>
-<script src="/app.js"></script>
+<script src="/app.js?v=2"></script>
 </body>
 </html>

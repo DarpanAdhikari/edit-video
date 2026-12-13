@@ -1,16 +1,18 @@
 """Cutroom local server: FastAPI + FFmpeg. Run with run.bat (Windows) or run.sh (Mac/Linux)."""
-import json, os, re, shutil, subprocess, threading, uuid
+import asyncio, json, os, re, secrets, shutil, subprocess, threading, time, uuid
 from pathlib import Path
 from typing import Optional
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 BASE = Path(__file__).parent
 WORK = BASE / "workspace"
+ROOMS = WORK / "rooms"
 (WORK / "uploads").mkdir(parents=True, exist_ok=True)
 (WORK / "jobs").mkdir(exist_ok=True)
+ROOMS.mkdir(parents=True, exist_ok=True)
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 # libx264 (CPU, works everywhere). GPU options: h264_nvenc, h264_qsv, h264_videotoolbox
@@ -18,6 +20,10 @@ ENCODER = os.environ.get("CUTROOM_ENCODER", "libx264")
 app = FastAPI(title="Cutroom")
 JOBS: dict = {}
 HEX32 = re.compile(r"[0-9a-f]{32}")
+ROOM_RE = re.compile(r"[a-z0-9]{6,16}")
+ROOM_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+ROOM_LOCKS: dict = {}
+ROOM_LOCKS_GUARD = threading.Lock()
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 IMAGE_CODECS = {"png", "mjpeg", "webp", "bmp", "gif"}
 
@@ -121,6 +127,11 @@ class TimelineProject(BaseModel):
     tracks_hidden: list[int] = []
 
 
+class RoomSave(BaseModel):
+    rev: int = 0
+    project: dict
+
+
 def probe(path: Path) -> dict:
     """Inspect a media file (video, image, or audio) via ffprobe."""
     r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)],
@@ -155,13 +166,80 @@ def probe(path: Path) -> dict:
     return {"kind": "video", "duration": dur, "width": w, "height": h, "has_audio": has_audio}
 
 
+def room_dir(rid: str) -> Path:
+    rid = (rid or "").strip().lower()
+    if not ROOM_RE.fullmatch(rid):
+        raise HTTPException(400, "Bad room id")
+    return ROOMS / rid
+
+
+def room_lock(rid: str) -> threading.Lock:
+    with ROOM_LOCKS_GUARD:
+        return ROOM_LOCKS.setdefault(rid, threading.Lock())
+
+
+def load_room(rid: str) -> dict:
+    path = room_dir(rid) / "project.json"
+    if not path.exists():
+        raise HTTPException(404, "Room not found. It may have been deleted.")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HTTPException(500, "The room file is damaged.")
+    if not isinstance(data, dict):
+        raise HTTPException(500, "The room file is damaged.")
+    return data
+
+
+def write_room(rid: str, project: dict):
+    d = room_dir(rid)
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / "project.json.tmp"
+    tmp.write_text(json.dumps(project, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    for attempt in range(6):
+        try:
+            os.replace(tmp, d / "project.json")
+            return
+        except PermissionError:  # Windows may briefly lock the file while a reader has it open
+            if attempt == 5:
+                raise
+            time.sleep(0.05)
+
+
+def new_room_id() -> str:
+    for _ in range(50):
+        rid = "".join(secrets.choice(ROOM_ALPHABET) for _ in range(8))
+        if not (ROOMS / rid).exists():
+            return rid
+    raise HTTPException(500, "Could not create a room id.")
+
+
+def fresh_project(assets: Optional[list] = None) -> dict:
+    now = time.time()
+    return {
+        "rev": 1,
+        "created": now,
+        "updated": now,
+        "assets": assets or [],
+        "tracks": [
+            {"id": 1, "name": "Track 1 (Base)", "muted": False, "hidden": False},
+            {"id": 2, "name": "Track 2 (Overlay)", "muted": False, "hidden": False},
+        ],
+        "nextTrackId": 3,
+        "nextClipId": 1,
+        "canvas": {"width": 0, "height": 0, "bg": "#000000"},
+        "clips": [],
+    }
+
+
 def upload_path(vid: str) -> Path:
     if not HEX32.fullmatch(vid):
         raise HTTPException(400, "Bad id")
-    found = list((WORK / "uploads").glob(vid + ".*"))
-    if not found:
-        raise HTTPException(404, "Asset not found. Upload it again.")
-    return found[0]
+    for folder in [WORK / "uploads", *sorted(ROOMS.glob("*/uploads"))]:
+        found = list(folder.glob(vid + ".*"))
+        if found:
+            return found[0]
+    raise HTTPException(404, "Asset not found. Upload it again.")
 
 
 def even(n: float) -> int:
@@ -623,10 +701,22 @@ def health():
 
 
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...)):
+async def upload(file: UploadFile = File(...), room: str = Form("")):
     aid = uuid.uuid4().hex
     ext = Path(file.filename or "video.mp4").suffix.lower()[:8] or ".mp4"
-    path = WORK / "uploads" / f"{aid}{ext}"
+    created = False
+    if room.strip():
+        rid = room.strip().lower()
+        d = room_dir(rid)
+        if not (d / "project.json").exists():
+            raise HTTPException(404, "Room not found. It may have been deleted.")
+    else:
+        rid = new_room_id()
+        d = ROOMS / rid
+        created = True
+    updir = d / "uploads"
+    updir.mkdir(parents=True, exist_ok=True)
+    path = updir / f"{aid}{ext}"
     with open(path, "wb") as out:
         while chunk := await file.read(1 << 20):
             out.write(chunk)
@@ -634,8 +724,55 @@ async def upload(file: UploadFile = File(...)):
         meta = probe(path)
     except HTTPException:
         path.unlink(missing_ok=True)
+        if created:
+            shutil.rmtree(d, ignore_errors=True)
         raise
-    return {"id": aid, "name": Path(file.filename or "asset").stem, "url": f"/api/asset/{aid}", **meta}
+    asset = {"id": aid, "name": Path(file.filename or "asset").stem, "url": f"/api/asset/{aid}", **meta}
+    result = {**asset, "room": rid}
+    if created:
+        with room_lock(rid):
+            write_room(rid, fresh_project([asset]))
+        result["rev"] = 1
+    return result
+
+
+@app.get("/api/room/{rid}")
+def get_room(rid: str):
+    return load_room(rid)
+
+
+@app.put("/api/room/{rid}")
+def save_room(rid: str, data: RoomSave):
+    rid = rid.strip().lower()
+    with room_lock(rid):
+        current = load_room(rid)
+        if data.rev != current.get("rev", 0):
+            raise HTTPException(409, detail={"conflict": True, "rev": current.get("rev", 0), "project": current})
+        project = dict(data.project or {})
+        for key, fallback in fresh_project().items():
+            project.setdefault(key, fallback)
+        project["id"] = rid
+        project["rev"] = current.get("rev", 0) + 1
+        project["created"] = current.get("created", project.get("created", time.time()))
+        project["updated"] = time.time()
+        if len(json.dumps(project, ensure_ascii=False)) > 25 * 1024 * 1024:
+            raise HTTPException(413, "Room project is too large.")
+        write_room(rid, project)
+    return {"rev": project["rev"], "saved": True}
+
+
+@app.get("/api/room/{rid}/wait")
+async def wait_room(rid: str, rev: int = 0, timeout: float = 20):
+    """Long-poll: returns as soon as the room is saved with a newer revision."""
+    rid = rid.strip().lower()
+    deadline = time.monotonic() + max(1.0, min(30.0, timeout))
+    while True:
+        current_rev = load_room(rid).get("rev", 0)
+        if current_rev > rev:
+            return {"rev": current_rev, "changed": True}
+        if time.monotonic() >= deadline:
+            return {"rev": current_rev, "changed": False}
+        await asyncio.sleep(0.4)
 
 
 @app.get("/api/video/{vid}")

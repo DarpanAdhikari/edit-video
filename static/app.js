@@ -39,6 +39,16 @@ const SL = {
 };
 
 const TRACK_HDR_W = 120;
+const ROOM_FROM_URL = new URLSearchParams(location.search).get('room');
+
+function newClipId() {
+  P.nextClipId++;
+  return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function newTrackId() {
+  return 100000 + Math.floor(Math.random() * 899999000);
+}
 
 const P = {
   assets: [],
@@ -56,7 +66,9 @@ const P = {
   cropMode: false,
   snap: true,
   activeDrawer: 'media',
-  activeTab: 'transform'
+  activeTab: 'transform',
+  room: ROOM_FROM_URL ? ROOM_FROM_URL.toLowerCase() : null,
+  rev: 0
 };
 
 const undoStack = [];
@@ -64,6 +76,17 @@ const redoStack = [];
 const mediaPool = new Map();
 let rafId = null;
 let lastTick = 0;
+
+// --- Shared room sync state ---
+let roomReady = false;
+let roomSyncStarted = false;
+let lastSyncedProject = null;   // project as of P.rev on the server
+let lastSyncedJson = null;
+let saveTimer = null;
+let saving = false;
+let saveQueued = false;
+let remotePending = null;
+let busyMouse = false;
 
 // Build inspector sliders
 for (const g in SL) {
@@ -123,6 +146,7 @@ function pushUndo(prevSnap) {
   if (undoStack.length > 50) undoStack.shift();
   redoStack.length = 0;
   updateHistoryButtons();
+  scheduleSave();
 }
 
 function restoreSnap(str) {
@@ -134,6 +158,7 @@ function restoreSnap(str) {
   P.nextClipId = s.nextClipId;
   P.cropMode = false;
   renderAll();
+  scheduleSave();
 }
 
 function undo() {
@@ -170,7 +195,7 @@ function totalDur() {
 
 function makeClip(opts) {
   return {
-    id: 'c' + (P.nextClipId++),
+    id: newClipId(),
     assetId: null,
     kind: 'video',
     name: 'Clip',
@@ -259,7 +284,7 @@ function addTextClip(preset = 'lower') {
 
 function addTrack(record = true) {
   const prev = record ? snapshot() : null;
-  const id = P.nextTrackId++;
+  const id = newTrackId();
   P.tracks.push({ id, name: `Track ${P.tracks.length + 1} (Overlay)`, muted: false, hidden: false });
   if (record) { pushUndo(prev); renderTimeline(); }
 }
@@ -883,8 +908,8 @@ function renderTimeline() {
         <button class="tr-mute ${tr.muted ? 'active' : ''}" title="Mute track">${tr.muted ? 'Muted' : 'Audio'}</button>
         <button class="tr-hide ${tr.hidden ? 'active' : ''}" title="Hide track">${tr.hidden ? 'Hidden' : 'Show'}</button>
       </div>`;
-    hdr.querySelector('.tr-mute').onclick = () => { tr.muted = !tr.muted; renderTimeline(); updateStageAt(P.playhead); };
-    hdr.querySelector('.tr-hide').onclick = () => { tr.hidden = !tr.hidden; renderTimeline(); updateStageAt(P.playhead); };
+    hdr.querySelector('.tr-mute').onclick = () => { tr.muted = !tr.muted; renderTimeline(); updateStageAt(P.playhead); scheduleSave(); };
+    hdr.querySelector('.tr-hide').onclick = () => { tr.hidden = !tr.hidden; renderTimeline(); updateStageAt(P.playhead); scheduleSave(); };
     const rm = hdr.querySelector('.rm-tr');
     if (rm) rm.onclick = () => removeTrack(tr.id);
 
@@ -1194,6 +1219,7 @@ function applyInspectorToClip() {
   updateLayerGeometry(c);
   renderTimeline();
   updateStageAt(P.playhead);
+  scheduleSave();
 }
 
 let sliderUndoSnap = null;
@@ -1374,7 +1400,7 @@ $('splitBtn').onclick = () => {
   }
   const prev = snapshot();
   const offset = P.playhead - c.at;
-  const right = makeClip({ ...c, id: 'c' + (P.nextClipId++), at: P.playhead });
+  const right = makeClip({ ...c, id: newClipId(), at: P.playhead });
   if (c.kind === 'video' || c.kind === 'audio') {
     const splitSrc = c.in_time + offset * c.speed;
     c.out_time = splitSrc;
@@ -1393,7 +1419,7 @@ $('dupBtn').onclick = () => {
   const c = getClip(P.selId);
   if (!c) return;
   const prev = snapshot();
-  const copy = makeClip({ ...c, id: 'c' + (P.nextClipId++), at: c.at + clipDur(c) });
+  const copy = makeClip({ ...c, id: newClipId(), at: c.at + clipDur(c) });
   P.clips.push(copy);
   pushUndo(prev);
   selectClip(copy.id);
@@ -1423,6 +1449,7 @@ document.querySelectorAll('#ratioPills button').forEach(btn => {
     $('preset').value = btn.dataset.ratio;
     syncRatioPills();
     renderStageLayers();
+    scheduleSave();
   };
 });
 
@@ -1431,11 +1458,13 @@ $('preset').onchange = e => {
   $('width').value = w; $('height').value = h;
   syncRatioPills();
   renderStageLayers();
+  scheduleSave();
 };
 ['width', 'height', 'bg'].forEach(id => $(id).addEventListener('input', () => {
   if (id !== 'bg') $('preset').value = '0x0';
   syncRatioPills();
   renderStageLayers();
+  scheduleSave();
 }));
 window.addEventListener('resize', renderStageLayers);
 syncRatioPills();
@@ -1475,6 +1504,362 @@ function renderAll() {
   updateHistoryButtons();
 }
 
+// --- Shared rooms: autosave + live sync ---
+function defaultTracks() {
+  return [
+    { id: 1, name: 'Track 1 (Base)', muted: false, hidden: false },
+    { id: 2, name: 'Track 2 (Overlay)', muted: false, hidden: false }
+  ];
+}
+
+function projectState(p) {
+  return {
+    assets: (p?.assets || []).map(({ thumb, room, ...a }) => a),
+    tracks: (p?.tracks || []).map(t => ({ ...t })),
+    clips: (p?.clips || []).map(c => ({ ...c })),
+    nextTrackId: p?.nextTrackId || 1,
+    nextClipId: p?.nextClipId || 1,
+    canvas: {
+      width: (p?.canvas?.width ?? 0) | 0,
+      height: (p?.canvas?.height ?? 0) | 0,
+      bg: p?.canvas?.bg || '#000000'
+    }
+  };
+}
+
+function collectProject() {
+  return projectState({
+    assets: P.assets,
+    tracks: P.tracks,
+    clips: P.clips,
+    nextTrackId: P.nextTrackId,
+    nextClipId: P.nextClipId,
+    canvas: {
+      width: +$('width').value | 0,
+      height: +$('height').value | 0,
+      bg: $('bg').value
+    }
+  });
+}
+
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function mergeById(baseArr, localArr, remoteArr) {
+  const base = new Map((baseArr || []).map(x => [x.id, x]));
+  const local = new Map((localArr || []).map(x => [x.id, x]));
+  const out = [];
+  for (const r of remoteArr || []) {
+    const l = local.get(r.id);
+    const b = base.get(r.id);
+    if (b && !l) continue;                  // deleted locally
+    if (b && l && !sameJson(l, b)) out.push(l); // local edit wins
+    else out.push(r);
+  }
+  for (const l of localArr || []) {
+    if (!base.has(l.id)) out.push(l);       // added locally
+  }
+  return out;
+}
+
+function mergeAssets(localAssets, remoteAssets) {
+  const seen = new Set();
+  const out = [];
+  for (const a of [...(remoteAssets || []), ...(localAssets || [])]) {
+    if (!seen.has(a.id)) { seen.add(a.id); out.push(a); }
+  }
+  return out;
+}
+
+function mergeProjects(base, local, remote) {
+  return {
+    assets: mergeAssets(local.assets, remote.assets),
+    tracks: mergeById(base.tracks, local.tracks, remote.tracks),
+    clips: mergeById(base.clips, local.clips, remote.clips),
+    nextTrackId: Math.max(local.nextTrackId || 0, remote.nextTrackId || 0),
+    nextClipId: Math.max(local.nextClipId || 0, remote.nextClipId || 0),
+    canvas: sameJson(local.canvas, base.canvas) ? remote.canvas : local.canvas
+  };
+}
+
+function stopPlayback() {
+  if (!P.playing) return;
+  P.playing = false;
+  cancelAnimationFrame(rafId);
+  $('playBtn').textContent = 'Play';
+}
+
+function resetMediaPool() {
+  for (const entry of mediaPool.values()) {
+    if (entry.el && entry.el.pause) entry.el.pause();
+    if (entry.el && entry.el.remove) entry.el.remove();
+    if (entry.layerEl) entry.layerEl.remove();
+  }
+  mediaPool.clear();
+}
+
+function applyProject(proj) {
+  stopPlayback();
+  resetMediaPool();
+  const oldThumbs = new Map(P.assets.filter(a => a.thumb).map(a => [a.id, a.thumb]));
+  P.assets = (proj.assets || []).map(a => ({ ...a, thumb: a.thumb || oldThumbs.get(a.id) }));
+  P.tracks = (proj.tracks && proj.tracks.length) ? proj.tracks.map(t => ({ ...t })) : defaultTracks();
+  P.clips = (proj.clips || []).map(c => ({ ...c }));
+  P.nextTrackId = Math.max(proj.nextTrackId || 3, ...P.tracks.map(t => +t.id || 0), 3);
+  P.nextClipId = Math.max(proj.nextClipId || 1, 1);
+  const cv = proj.canvas || {};
+  $('width').value = cv.width || 0;
+  $('height').value = cv.height || 0;
+  $('bg').value = cv.bg || '#000000';
+  const presetVal = `${+$('width').value || 0}x${+$('height').value || 0}`;
+  $('preset').value = [...$('preset').options].some(o => o.value === presetVal) ? presetVal : '0x0';
+  P.rev = proj.rev || P.rev || 0;
+  if (!P.clips.some(c => c.id === P.selId)) { P.selId = null; P.cropMode = false; }
+  P.playhead = Math.max(0, Math.min(P.playhead, totalDur()));
+  undoStack.length = 0;
+  redoStack.length = 0;
+  updateHistoryButtons();
+  for (const a of P.assets) if (a.kind === 'video' && !a.thumb) generateVideoThumb(a);
+  syncRatioPills();
+  updateRoomUI();
+}
+
+function roomShareUrl(rid) {
+  return location.origin + location.pathname + '?room=' + encodeURIComponent(rid);
+}
+
+function setRoomInUrl(rid) {
+  const u = new URL(location.href);
+  if (rid) u.searchParams.set('room', rid);
+  else u.searchParams.delete('room');
+  history.replaceState(null, '', u.toString());
+}
+
+function setSyncState(text, isError = false) {
+  const el = $('syncState');
+  if (!el) return;
+  el.hidden = !P.room;
+  el.textContent = text || '';
+  el.classList.toggle('err', !!isError);
+}
+
+function updateRoomUI() {
+  const btn = $('roomBtn');
+  if (btn) {
+    btn.hidden = !P.room;
+    if (P.room) {
+      btn.textContent = 'Room · ' + P.room;
+      btn.title = 'Copy the room link. Anyone with it can edit.';
+    }
+  }
+  setSyncState(P.room ? ($('syncState').textContent || 'Saved') : '');
+  $('fname').textContent = P.assets.length
+    ? `${P.assets.length} asset${P.assets.length > 1 ? 's' : ''}`
+    : 'Local Studio';
+}
+
+function scheduleSave(delay = 700) {
+  if (!P.room || !roomReady) return;
+  clearTimeout(saveTimer);
+  setSyncState('Unsaved');
+  saveTimer = setTimeout(saveNow, delay);
+}
+
+async function saveNow() {
+  saveTimer = null;
+  if (!P.room || !roomReady) return;
+  if (saving) { saveQueued = true; return; }
+  const project = collectProject();
+  const json = JSON.stringify(project);
+  if (lastSyncedJson === json) { setSyncState('Saved'); flushPendingRemote(); return; }
+  saving = true;
+  setSyncState('Saving…');
+  let retry = false;
+  let retryDelay = 400;
+  try {
+    const res = await fetch(`/api/room/${P.room}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rev: P.rev, project })
+    });
+    if (res.status === 409) {
+      const detail = (await res.json()).detail || {};
+      const remote = detail.project;
+      if (!remote) throw new Error('Save conflict');
+      const remoteState = projectState(remote);
+      const base = lastSyncedProject || remoteState;
+      const merged = mergeProjects(base, collectProject(), remoteState);
+      P.rev = detail.rev ?? remote.rev ?? P.rev;
+      lastSyncedProject = remoteState;
+      lastSyncedJson = JSON.stringify(remoteState);
+      applyProject({ ...merged, rev: P.rev });
+      renderAll();
+      setSyncState('Merged — saving…');
+      retry = true;
+    } else if (!res.ok) {
+      if (res.status === 404) {
+        roomReady = false;
+        roomSyncStarted = false;
+        setSyncState('Room deleted', true);
+        return;
+      }
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Save failed');
+    } else {
+      const j = await res.json();
+      P.rev = j.rev;
+      lastSyncedProject = JSON.parse(JSON.stringify(project));
+      lastSyncedJson = JSON.stringify(project);
+      setSyncState('Saved');
+    }
+  } catch (e) {
+    retry = true;
+    retryDelay = 3000;
+    setSyncState('Offline — retrying', true);
+  } finally {
+    saving = false;
+    if (retry || saveQueued) {
+      saveQueued = false;
+      scheduleSave(retryDelay);
+    } else {
+      flushPendingRemote();
+    }
+  }
+}
+
+async function fetchRoomProject(rid) {
+  const res = await fetch(`/api/room/${rid}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(res.status === 404 ? 'Room not found' : 'Could not load room');
+  return res.json();
+}
+
+function isBusyEditing() {
+  if (busyMouse) return true;
+  const ae = document.activeElement;
+  return !!ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName);
+}
+
+function handleRemoteProject(remote) {
+  if (!P.room || !remote || (remote.rev || 0) <= P.rev) return;
+  if (isBusyEditing() || saving || saveTimer) { remotePending = remote; return; }
+  const remoteState = projectState(remote);
+  if (sameJson(remoteState, collectProject())) {
+    // Our own save echoed back through the live stream: just record its revision.
+    P.rev = remote.rev;
+    lastSyncedProject = remoteState;
+    lastSyncedJson = JSON.stringify(remoteState);
+    setSyncState('Saved');
+    return;
+  }
+  applyRemoteProject(remote);
+}
+
+function applyRemoteProject(remote) {
+  if (!P.room || (remote.rev || 0) <= P.rev) return;
+  const remoteState = projectState(remote);
+  const base = lastSyncedProject;
+  const local = collectProject();
+  const dirty = !base || !sameJson(local, base);
+  const next = dirty ? mergeProjects(base || remoteState, local, remoteState) : remoteState;
+  P.rev = remote.rev;
+  lastSyncedProject = remoteState;
+  lastSyncedJson = JSON.stringify(remoteState);
+  applyProject({ ...next, rev: remote.rev });
+  renderAll();
+  if (!sameJson(next, remoteState)) {
+    setSyncState('Merged — saving…');
+    scheduleSave(150);
+  } else {
+    setSyncState('Saved');
+  }
+}
+
+function flushPendingRemote() {
+  if (!remotePending || saving || isBusyEditing()) return;
+  const remote = remotePending;
+  remotePending = null;
+  applyRemoteProject(remote);
+}
+
+function startRoomSync() {
+  if (!P.room || roomSyncStarted) return;
+  roomSyncStarted = true;
+  updateRoomUI();
+  setSyncState('Saved');
+  (async () => {
+    while (roomSyncStarted && P.room) {
+      const rid = P.room;
+      try {
+        const res = await fetch(`/api/room/${rid}/wait?rev=${P.rev}&timeout=20`, { cache: 'no-store' });
+        if (res.status === 404) {
+          roomReady = false;
+          roomSyncStarted = false;
+          setSyncState('Room deleted', true);
+          return;
+        }
+        if (!res.ok) throw new Error('Room wait failed');
+        const j = await res.json();
+        if (j.changed && P.room === rid) {
+          handleRemoteProject(await fetchRoomProject(rid));
+          // If a save or an interaction is still pending, avoid hammering the server.
+          if (P.rev < j.rev) await new Promise(r => setTimeout(r, 800));
+        }
+      } catch (e) {
+        if (!roomSyncStarted || P.room !== rid) break;
+        setSyncState('Reconnecting…', true);
+        await new Promise(r => setTimeout(r, 2500));
+      }
+    }
+  })();
+}
+
+async function initRoom() {
+  updateRoomUI();
+  if (!P.room) { renderAll(); return; }
+  setSyncState('Loading…');
+  try {
+    const remote = await fetchRoomProject(P.room);
+    lastSyncedProject = projectState(remote);
+    lastSyncedJson = JSON.stringify(lastSyncedProject);
+    P.rev = remote.rev || 0;
+    applyProject(remote);
+    roomReady = true;
+    renderAll();
+    setSyncState('Saved');
+    startRoomSync();
+    msg('Room ' + P.room + ' loaded');
+  } catch (e) {
+    if (e.message === 'Room not found') {
+      roomReady = false;
+      P.room = null;
+      P.rev = 0;
+      setRoomInUrl(null);
+      updateRoomUI();
+      renderAll();
+      msg('Room not found — starting a new project.');
+      return;
+    }
+    setSyncState('Offline — retrying', true);
+    msg('Room unavailable — retrying…');
+    setTimeout(() => { if (P.room) initRoom(); }, 3000);
+  }
+}
+
+$('roomBtn').onclick = async () => {
+  if (!P.room) return;
+  const url = roomShareUrl(P.room);
+  try {
+    await navigator.clipboard.writeText(url);
+    msg('Room link copied. Anyone with it can edit.');
+  } catch {
+    window.prompt('Copy this room link:', url);
+  }
+};
+
+document.addEventListener('mousedown', () => { busyMouse = true; }, true);
+window.addEventListener('mouseup', () => { busyMouse = false; setTimeout(flushPendingRemote, 40); }, true);
+document.addEventListener('focusout', () => setTimeout(flushPendingRemote, 80), true);
+window.addEventListener('blur', () => { busyMouse = false; flushPendingRemote(); });
+
 // Upload handling
 async function loadFiles(fileList) {
   const files = [...fileList].filter(Boolean);
@@ -1483,19 +1868,30 @@ async function loadFiles(fileList) {
     msg('Uploading ' + f.name + '…');
     const fd = new FormData();
     fd.append('file', f);
+    if (P.room) fd.append('room', P.room);
     try {
       const r = await fetch('/api/upload', { method: 'POST', body: fd });
       if (!r.ok) throw new Error((await r.json()).detail);
       const m = await r.json();
+      if (!P.room && m.room) {
+        P.room = m.room;
+        P.rev = m.rev || 1;
+        lastSyncedProject = null;
+        lastSyncedJson = null;
+        roomReady = true;
+        setRoomInUrl(P.room);
+        startRoomSync();
+      }
       P.assets.push(m);
+      updateRoomUI();
       if (m.kind === 'video') generateVideoThumb(m);
-      $('fname').textContent = `${P.assets.length} asset${P.assets.length > 1 ? 's' : ''}`;
       if (P.clips.length === 0) {
         addAssetClip(m, 'base');
       } else {
         renderAssets();
         layoutCanvas();
       }
+      if (P.room) scheduleSave(150);
       msg('Loaded ' + m.name);
     } catch (e) {
       msg('Upload failed: ' + e.message);
@@ -1606,3 +2002,4 @@ $('export').onclick = async () => {
 };
 
 renderTimeline();
+initRoom();
