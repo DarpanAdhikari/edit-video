@@ -1,3 +1,4 @@
+![Project Screenshot](https://media.licdn.com/dms/image/v2/D5622AQGwQt5C4AD1Sw/feedshare-shrink_800/B56aJvjCX1KcAg-/0/1797167785723?e=1798675200&v=beta&t=w96ZfWTysDaG40Z2Srprkfwnqxp1baz6uQ0TAb2Kw7g)
 # Cutroom (local edition)
 
 A video editor that runs on your own PC. The page is a simple editor; the heavy work is done by FFmpeg through a small Python server, so exports are much faster than recording in a browser.
