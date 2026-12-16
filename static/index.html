@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <title>Cutroom Studio (local)</title>
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="stylesheet" href="/style.css?v=2">
+  <link rel="stylesheet" href="/style.css?v=9">
 </head>
 <body>
 <div class="app">
@@ -14,6 +14,8 @@
       <h1>Cutroom</h1>
       <span class="badge" id="fname">Local Studio</span>
     </div>
+
+    <button class="sm" id="libraryBtn" title="Browse saved projects and exports">Library</button>
 
     <button class="badge room-btn" id="roomBtn" hidden title="Copy room link">Room</button>
     <span class="badge sync-state" id="syncState" hidden></span>
@@ -24,6 +26,7 @@
       <button type="button" class="sm" data-ratio="1080x1920">9:16</button>
       <button type="button" class="sm" data-ratio="1080x1080">1:1</button>
       <button type="button" class="sm" data-ratio="1080x1350">4:5</button>
+      <button type="button" class="sm" data-ratio="custom" title="Drag the preview frame edges or corners to set a custom size">Custom</button>
     </div>
 
     <div class="sp"></div>
@@ -51,9 +54,17 @@
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M12 6v14M8 20h8"/></svg>
         <span>Text</span>
       </button>
+      <button type="button" class="rail-btn" data-drawer="captions" title="Import and style subtitles">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v12H8l-4 3z"/><path d="M7 9h4m2 0h4M7 13h3m3 0h4"/></svg>
+        <span>Captions</span>
+      </button>
       <button type="button" class="rail-btn" data-drawer="effects" title="Visual Effects & Looks">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9z"/><path d="M5 18l1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/></svg>
         <span>Effects</span>
+      </button>
+      <button type="button" class="rail-btn" data-drawer="animate" title="Custom Image Animation">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 17c2-1 2-8 6-8s4 2 6-1"/><path d="M12 5l2 4-4 1"/></svg>
+        <span>Animate</span>
       </button>
       <button type="button" class="rail-btn" data-drawer="transitions" title="Transitions">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="8" height="14" rx="1"/><rect x="13" y="5" width="8" height="14" rx="1" opacity=".5"/><path d="M9 12h6"/></svg>
@@ -74,6 +85,17 @@
         </div>
         <div class="assets-grid" id="assetsList">
           <div class="empty-hint dim">Drop video, image, or audio files anywhere, or click + Import.</div>
+        </div>
+      </div>
+
+      <div class="drawer-pane" data-pane="animate" hidden>
+        <div class="drawer-head"><strong>Custom Animation</strong></div>
+        <div class="grp">
+          <p class="dim motion-help" id="motionHelp">Select an image clip on the timeline to create a motion path.</p>
+          <button type="button" class="pri" id="motionEditBtn" disabled>Create path</button>
+          <button type="button" id="motionAddPointBtn" disabled>+ Add next waypoint</button>
+          <button type="button" class="sm" id="clearMotionBtn" disabled>Clear custom animation</button>
+          <p class="dim motion-help">Drag the numbered points on the preview to move them. Set their times and positions in the Animation tab.</p>
         </div>
       </div>
 
@@ -99,6 +121,33 @@
             <strong>Clean Subtitle</strong>
             <span class="dim">No background box</span>
           </button>
+        </div>
+      </div>
+
+      <div class="drawer-pane" data-pane="captions" hidden>
+        <div class="drawer-head"><strong>Captions</strong></div>
+        <div class="grp">
+          <p class="dim">Import an SRT subtitle file. Each subtitle becomes a timed, editable caption on the timeline.</p>
+          <button type="button" class="pri" id="importSrtBtn">Import .srt file</button>
+          <label>Caption style
+            <select id="captionStyle">
+              <option value="classic">Classic subtitle</option><option value="clean">Clean minimal</option>
+              <option value="bold">Creator bold</option><option value="compact">Compact pill</option>
+              <option value="top">Top headline</option><option value="karaoke">Karaoke highlight</option>
+            </select>
+          </label>
+          <label>Font size <b id="captionSizeVal">4.5%</b><input type="range" id="captionSize" min="2" max="10" step="0.1" value="4.5"></label>
+          <label>Text color <input type="color" id="captionColor" value="#ffffff"></label>
+          <label>Position <b id="captionYVal">87%</b><input type="range" id="captionY" min="5" max="95" step="1" value="87"></label>
+          <label class="chk"><input type="checkbox" id="captionBox" checked> Dark text background</label>
+          <label>Animation
+            <select id="captionAnimation">
+              <option value="none">None</option><option value="fade">Fade in/out</option>
+              <option value="zoomin">Pop in</option><option value="slideup">Slide up</option>
+              <option value="wipedown">Wipe down</option>
+            </select>
+          </label>
+          <p class="dim">Style and animation apply to captions imported next. Adjust individual lines in the timeline inspector.</p>
         </div>
       </div>
 
@@ -171,6 +220,16 @@
           <strong>Canvas &amp; Export</strong>
         </div>
         <div class="grp">
+          <label>Project frame rate
+            <select id="frameRate">
+              <option value="24/1">24 fps</option>
+              <option value="25/1">25 fps</option>
+              <option value="30/1" selected>30 fps</option>
+              <option value="30000/1001">29.97 fps (NTSC)</option>
+              <option value="50/1">50 fps</option>
+              <option value="60/1">60 fps</option>
+            </select>
+          </label>
           <label>Preset
             <select id="preset">
               <option value="0x0">Original size</option>
@@ -180,12 +239,18 @@
               <option value="1080x1080">Square 1080×1080</option>
               <option value="1080x1350">Portrait 1080×1350</option>
               <option value="3840x2160">4K 3840×2160</option>
+              <option value="custom">Custom size</option>
             </select>
           </label>
           <div class="two">
             <label>Width<input type="number" id="width" value="0" min="0" max="7680"></label>
             <label>Height<input type="number" id="height" value="0" min="0" max="7680"></label>
           </div>
+          <div class="row">
+            <button type="button" class="sm" id="frameResizeBtnSide">Resize frame visually</button>
+            <button type="button" class="sm" id="fitFrameBtn">Fit preview</button>
+          </div>
+          <p class="dim frame-hint">Drag the preview frame edges or corners to resize it. Corner drags keep the ratio; hold Shift for a free ratio. Type exact Width/Height values above, and use Fit preview to return the frame to full stage size.</p>
           <label>Background colour<input type="color" id="bg" value="#000000"></label>
           <div class="two">
             <label>Format
@@ -222,15 +287,31 @@
           <div class="snap-guide x" id="guideX" hidden></div>
           <div class="snap-guide y" id="guideY" hidden></div>
         </div>
+        <button type="button" class="frame-chip" id="frameChip" hidden title="Click to resize the output frame">
+          <span class="frame-chip-icon" aria-hidden="true">⤢</span>
+          <span id="frameChipText">16:9 · 1920×1080</span>
+        </button>
+        <div class="frame-overlay" id="frameOverlay" hidden aria-hidden="true">
+          <span class="frame-size-badge" id="frameSizeBadge"></span>
+          <div class="frame-handle n" data-frame-handle="n" title="Resize height"></div>
+          <div class="frame-handle s" data-frame-handle="s" title="Resize height"></div>
+          <div class="frame-handle e" data-frame-handle="e" title="Resize width"></div>
+          <div class="frame-handle w" data-frame-handle="w" title="Resize width"></div>
+          <div class="frame-handle nw" data-frame-handle="nw" title="Resize frame (Shift: free ratio)"></div>
+          <div class="frame-handle ne" data-frame-handle="ne" title="Resize frame (Shift: free ratio)"></div>
+          <div class="frame-handle sw" data-frame-handle="sw" title="Resize frame (Shift: free ratio)"></div>
+          <div class="frame-handle se" data-frame-handle="se" title="Resize frame (Shift: free ratio)"></div>
+        </div>
       </div>
 
       <div class="transport">
         <button class="pri sm" id="playBtn" disabled>Play</button>
-        <button class="sm" id="stepBackBtn" disabled title="Step back 0.1s">◀</button>
-        <button class="sm" id="stepFwdBtn" disabled title="Step forward 0.1s">▶</button>
+        <button class="sm" id="stepBackBtn" disabled title="Previous frame (,)">◀</button>
+        <button class="sm" id="stepFwdBtn" disabled title="Next frame (.)">▶</button>
         <span class="tl-time" id="timeReadout">0.0s / 0.0s</span>
         <span class="sp"></span>
         <span class="dim status-msg" id="msg">Ready</span>
+        <button class="sm" id="frameResizeBtn" hidden title="Drag the preview frame edges or corners to set a custom output size">Resize frame</button>
         <button class="sm" id="cropModeBtn" hidden>Visual crop</button>
       </div>
     </section>
@@ -252,6 +333,7 @@
           <button type="button" class="tab-btn" data-tab="color">Color &amp; FX</button>
           <button type="button" class="tab-btn" data-tab="audio">Time/Audio</button>
           <button type="button" class="tab-btn" data-tab="text" hidden>Text</button>
+          <button type="button" class="tab-btn" data-tab="animation" hidden>Animation</button>
         </div>
 
         <div class="insp-body">
@@ -395,6 +477,26 @@
               </label>
             </div>
           </div>
+
+          <div class="tab-pane" data-tab-pane="animation" hidden>
+            <div class="grp">
+              <p class="dim motion-help">Points are timed from the start of the image clip. Each P-to-P row sets the travel time for that segment.</p>
+              <div class="two">
+                <label>Total travel time (s)<input type="number" id="motionDuration" min="0.1" step="0.1"></label>
+                <label>Playback
+                  <select id="motionMode">
+                    <option value="once">Once</option>
+                    <option value="loop">Repeat forward</option>
+                    <option value="reverse">Repeat backward</option>
+                    <option value="pingpong">Repeat both ways</option>
+                  </select>
+                </label>
+              </div>
+              <div class="motion-list-head"><strong>Path points</strong><span class="dim">Time · X · Y</span></div>
+              <div id="motionPoints" class="motion-points"></div>
+              <button type="button" id="motionAddPointSideBtn">+ Add next waypoint</button>
+            </div>
+          </div>
         </div>
       </div>
     </aside>
@@ -430,7 +532,29 @@
   </section>
 </div>
 
+<div id="contextMenu" class="context-menu" role="menu" aria-label="Editor actions" hidden></div>
+
+<dialog id="libraryDialog" class="library-dialog" aria-labelledby="libraryTitle">
+  <div class="library-head">
+    <div><h2 id="libraryTitle">Project library</h2><p class="dim">Resume saved edits or review exported videos.</p></div>
+    <div class="row">
+      <button type="button" class="sm" id="libraryRefresh">Refresh</button>
+      <button type="button" class="sm" id="libraryClose" aria-label="Close library">✕</button>
+    </div>
+  </div>
+  <div id="libraryStatus" class="dim library-status" aria-live="polite"></div>
+  <section class="library-section">
+    <h3>Saved projects</h3>
+    <div class="library-grid" id="projectList"></div>
+  </section>
+  <section class="library-section">
+    <h3>Exports</h3>
+    <div class="library-grid export-grid" id="exportList"></div>
+  </section>
+</dialog>
+
 <input type="file" id="file" accept="video/*,image/*,audio/*" multiple hidden>
-<script src="/app.js?v=2"></script>
+<input type="file" id="srtFile" accept=".srt,application/x-subrip,text/plain" hidden>
+<script src="/app.js?v=9"></script>
 </body>
 </html>

@@ -7,7 +7,8 @@ from typing import Optional
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from timeline_time import normalize_frame_rate, parse_ffprobe_rational
 
 BASE = Path(__file__).parent
 WORK = BASE / "workspace"
@@ -105,6 +106,7 @@ class TimelineClip(BaseModel):
     trans_in_dur: float = 0.6
     trans_out: str = "none"
     trans_out_dur: float = 0.6
+    custom_motion: Optional[dict] = None
     speed: float = 1.0
     volume: float = 100.0
     mute: bool = False
@@ -116,12 +118,17 @@ class TimelineClip(BaseModel):
     text_box: bool = True
 
 
+class FrameRate(BaseModel):
+    num: int = Field(default=30, gt=0)
+    den: int = Field(default=1, gt=0)
+
+
 class TimelineProject(BaseModel):
     clips: list[TimelineClip]
     width: int = 0
     height: int = 0
     bg: str = "#000000"
-    fps: int = 30
+    frame_rate: FrameRate = Field(default_factory=FrameRate, alias="frameRate")
     format: str = "mp4"
     quality: str = "balanced"
     lossless_trim: bool = True
@@ -143,14 +150,21 @@ def probe(path: Path) -> dict:
     info = json.loads(r.stdout)
     streams = info.get("streams", [])
     vs = [s for s in streams if s.get("codec_type") == "video"]
+    aus = [s for s in streams if s.get("codec_type") == "audio"]
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
+    stream_time_bases = [
+        {"type": s.get("codec_type"), "time_base": parse_ffprobe_rational(s.get("time_base"))}
+        for s in streams if s.get("codec_type") in ("video", "audio")
+    ]
     dur = float(info.get("format", {}).get("duration", 0) or 0)
     ext = path.suffix.lower()
 
     if not vs:
         if not has_audio:
             raise HTTPException(400, "No video, image, or audio stream found in that file.")
-        return {"kind": "audio", "duration": dur, "width": 0, "height": 0, "has_audio": True}
+        return {"kind": "audio", "duration": dur, "width": 0, "height": 0, "has_audio": True,
+                "time_base": parse_ffprobe_rational(aus[0].get("time_base")) if aus else None,
+                "stream_time_bases": stream_time_bases}
 
     v = vs[0]
     w, h = int(v["width"]), int(v["height"])
@@ -163,9 +177,14 @@ def probe(path: Path) -> dict:
         w, h = h, w
 
     is_image = ext in IMAGE_EXTS or (v.get("codec_name") in IMAGE_CODECS and not has_audio and dur <= 0.1)
+    stream_rate = parse_ffprobe_rational(v.get("avg_frame_rate")) or parse_ffprobe_rational(v.get("r_frame_rate"))
+    time_base = parse_ffprobe_rational(v.get("time_base"))
     if is_image:
-        return {"kind": "image", "duration": dur if dur > 0.1 else 5.0, "width": w, "height": h, "has_audio": False}
-    return {"kind": "video", "duration": dur, "width": w, "height": h, "has_audio": has_audio}
+        return {"kind": "image", "duration": dur if dur > 0.1 else 5.0, "width": w, "height": h,
+                "has_audio": False, "frame_rate": None, "time_base": time_base,
+                "stream_time_bases": stream_time_bases}
+    return {"kind": "video", "duration": dur, "width": w, "height": h, "has_audio": has_audio,
+            "frame_rate": stream_rate, "time_base": time_base, "stream_time_bases": stream_time_bases}
 
 
 def room_dir(rid: str) -> Path:
@@ -229,6 +248,7 @@ def fresh_project(assets: Optional[list] = None) -> dict:
         ],
         "nextTrackId": 3,
         "nextClipId": 1,
+        "frameRate": {"num": 30, "den": 1},
         "canvas": {"width": 0, "height": 0, "bg": "#000000"},
         "clips": [],
     }
@@ -360,6 +380,45 @@ def drawtext_filter(text: str, text_file: Path, W: int, H: int, size_pct: float,
     return dt
 
 
+def custom_motion_expr(motion: dict, axis: str, canvas_size: int, at: float) -> Optional[str]:
+    """Build an FFmpeg overlay expression for a clip's custom waypoint path."""
+    if not isinstance(motion, dict) or not motion.get("enabled"):
+        return None
+    raw = motion.get("points") or []
+    points = []
+    for point in raw:
+        try:
+            points.append({"t": max(0.0, float(point["t"])), axis: max(0.0, min(100.0, float(point[axis])))})
+        except (KeyError, TypeError, ValueError):
+            continue
+    points.sort(key=lambda p: p["t"])
+    if len(points) < 2:
+        return None
+    first, last = points[0]["t"], points[-1]["t"]
+    span = max(0.01, float(motion.get("duration") or (last - first)), last - first)
+    local = f"max(0\\,t-{at:.6f})"
+    mode = motion.get("mode", "once")
+    if mode == "loop":
+        mapped = f"{first:.6f}+mod({local}\\,{span:.6f})"
+    elif mode == "reverse":
+        mapped = f"{first + span:.6f}-mod({local}\\,{span:.6f})"
+    elif mode == "pingpong":
+        cycle = f"mod({local}\\,{span * 2:.6f})"
+        mapped = f"{first:.6f}+if(lte({cycle}\\,{span:.6f})\\,{cycle}\\,{span * 2:.6f}-{cycle})"
+    else:
+        mapped = f"min({last:.6f}\\,{first:.6f}+{local})"
+    scale = canvas_size / 100.0
+    expr = f"{points[-1][axis] * scale:.6f}"
+    for i in range(len(points) - 2, -1, -1):
+        a, b = points[i], points[i + 1]
+        dt = max(0.001, b["t"] - a["t"])
+        start = a[axis] * scale
+        delta = (b[axis] - a[axis]) * scale
+        linear = f"{start:.6f}+({mapped}-{a['t']:.6f})*{delta / dt:.6f}"
+        expr = f"if(lt({mapped}\\,{b['t']:.6f})\\,{linear}\\,{expr})"
+    return expr
+
+
 def build_cmd(s: Settings, meta: dict, src: Path, dst: Path, jobdir: Path):
     start = max(0.0, s.start)
     end = min(s.end or meta["duration"], meta["duration"])
@@ -435,6 +494,13 @@ XFADE_OUT = {"fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft",
 
 def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
     """Build an FFmpeg filter_complex command for a multi-track timeline project."""
+    try:
+        fps_num, fps_den = normalize_frame_rate(p.frame_rate.num, p.frame_rate.den)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    fps = f"{fps_num}/{fps_den}" if fps_den != 1 else str(fps_num)
+    frame_time_base = f"{fps_den}/{fps_num}"
+    project_frame = fps_den / fps_num
     hidden = set(p.tracks_hidden)
     muted_tracks = set(p.tracks_muted)
     resolved = []
@@ -446,7 +512,7 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
         if c.kind == "text":
             if not c.text.strip():
                 continue
-            dur = max(0.1, c.duration)
+            dur = max(project_frame, c.duration)
             resolved.append({"idx": idx, "clip": c, "src": None, "meta": None, "in_t": 0.0,
                              "src_dur": dur, "out_dur": dur, "vis": is_vis, "aud": False})
             continue
@@ -455,13 +521,20 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
         src = upload_path(c.asset_id)
         meta = probe(src)
         if c.kind == "image" or meta["kind"] == "image":
-            dur = max(0.1, c.duration)
+            dur = max(project_frame, c.duration)
             resolved.append({"idx": idx, "clip": c, "src": src, "meta": meta, "in_t": 0.0,
                              "src_dur": dur, "out_dur": dur, "vis": is_vis, "aud": False})
         else:
             in_t = max(0.0, c.in_time)
             out_t = min(c.out_time if c.out_time is not None else meta["duration"], meta["duration"])
-            src_dur = max(0.1, out_t - in_t)
+            source_frame = project_frame
+            if meta.get("frame_rate"):
+                try:
+                    source_rate = meta["frame_rate"]
+                    source_frame = source_rate["den"] / source_rate["num"]
+                except (KeyError, TypeError, ZeroDivisionError):
+                    pass
+            src_dur = max(source_frame, out_t - in_t)
             sp = max(0.25, min(4.0, c.speed))
             out_dur = src_dur / sp
             resolved.append({"idx": idx, "clip": c, "src": src, "meta": meta, "in_t": in_t,
@@ -482,8 +555,7 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
     # Sort visual items bottom-to-top by track, then start time, then original order
     resolved.sort(key=lambda r: (r["clip"].track, r["clip"].at, r["idx"]))
     total_dur = max(max(0.0, r["clip"].at) + r["out_dur"] for r in resolved)
-    total_dur = max(0.1, total_dur)
-    fps = max(15, min(60, p.fps or 30))
+    total_dur = max(project_frame, total_dur)
 
     # Canvas size
     if p.width and p.height:
@@ -512,7 +584,7 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
         next_in += 1
 
     bg = "0x" + p.bg.lstrip("#")[:6]
-    fc = [f"color=c={bg}:s={W}x{H}:d={total_dur:.3f}:r={fps},format=rgba,settb=1/{fps}[v0]"]
+    fc = [f"color=c={bg}:s={W}x{H}:d={total_dur:.3f}:r={fps},format=rgba,settb={frame_time_base}[v0]"]
     v_cur = "v0"
     v_step = 0
     a_labels = []
@@ -610,21 +682,21 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
                 if f_out > 0.04:
                     vf.append(f"fade=t=out:st={dur - f_out:.2f}:d={f_out:.2f}:alpha=1")
 
-            vf.append(f"settb=1/{fps}")
+                vf.append(f"settb={frame_time_base}")
             c_lbl = f"c{r['idx']}"
             fc.append(f"[{in_i}:v]{','.join(vf)}[{c_lbl}]")
 
             if c.trans_in in XFADE_IN and d_in > 0.04:
                 tin_lbl = f"tin_{r['idx']}"
                 next_lbl = f"{c_lbl}_in"
-                fc.append(f"color=c=0x00000000:s={box_w}x{box_h}:d={d_in:.3f}:r={fps},format=rgba,settb=1/{fps}[{tin_lbl}]")
+                fc.append(f"color=c=0x00000000:s={box_w}x{box_h}:d={d_in:.3f}:r={fps},format=rgba,settb={frame_time_base}[{tin_lbl}]")
                 fc.append(f"[{tin_lbl}][{c_lbl}]xfade=transition={c.trans_in}:duration={d_in:.3f}:offset=0.0[{next_lbl}]")
                 c_lbl = next_lbl
 
             if c.trans_out in XFADE_OUT and d_out > 0.04:
                 tout_lbl = f"tout_{r['idx']}"
                 next_lbl = f"{c_lbl}_out"
-                fc.append(f"color=c=0x00000000:s={box_w}x{box_h}:d={d_out:.3f}:r={fps},format=rgba,settb=1/{fps}[{tout_lbl}]")
+                fc.append(f"color=c=0x00000000:s={box_w}x{box_h}:d={d_out:.3f}:r={fps},format=rgba,settb={frame_time_base}[{tout_lbl}]")
                 fc.append(f"[{c_lbl}][{tout_lbl}]xfade=transition={c.trans_out}:duration={d_out:.3f}:offset={dur - d_out:.3f}[{next_lbl}]")
                 c_lbl = next_lbl
 
@@ -635,7 +707,11 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
 
             v_step += 1
             v_next = f"v{v_step}"
-            fc.append(f"[{v_cur}][{c_lbl}]overlay=x={pos_x}:y={pos_y}:enable='between(t,{at:.3f},{end_t:.3f})':eof_action=pass[{v_next}]")
+            x_expr = custom_motion_expr(c.custom_motion, "x", W, at) if c.kind == "image" else None
+            y_expr = custom_motion_expr(c.custom_motion, "y", H, at) if c.kind == "image" else None
+            overlay_x = f"'{x_expr}'" if x_expr else str(pos_x)
+            overlay_y = f"'{y_expr}'" if y_expr else str(pos_y)
+            fc.append(f"[{v_cur}][{c_lbl}]overlay=x={overlay_x}:y={overlay_y}:enable='between(t,{at:.3f},{end_t:.3f})':eof_action=pass[{v_next}]")
             v_cur = v_next
 
         if r["aud"]:
@@ -736,6 +812,103 @@ async def upload(file: UploadFile = File(...), room: str = Form("")):
             write_room(rid, fresh_project([asset]))
         result["rev"] = 1
     return result
+
+
+@app.get("/api/library")
+def library():
+    """List saved editable rooms and completed export files."""
+    projects = []
+    for folder in ROOMS.iterdir():
+        if not folder.is_dir() or not ROOM_RE.fullmatch(folder.name):
+            continue
+        try:
+            data = load_room(folder.name)
+        except HTTPException:
+            continue
+        assets = data.get("assets") or []
+        clips = data.get("clips") or []
+        visual = next((a for a in assets if a.get("kind") in ("image", "video")), None)
+        projects.append({
+            "id": folder.name,
+            "name": (assets[0].get("name") if assets else "Untitled project") or "Untitled project",
+            "assets": len(assets),
+            "clips": len(clips),
+            "updated": data.get("updated", data.get("created", folder.stat().st_mtime)),
+            "preview": f"/api/room/{folder.name}/preview" if visual else None,
+        })
+    projects.sort(key=lambda p: p["updated"], reverse=True)
+
+    exports = []
+    jobs_dir = WORK / "jobs"
+    for folder in jobs_dir.iterdir():
+        if not folder.is_dir() or not HEX32.fullmatch(folder.name):
+            continue
+        output = next((p for p in folder.glob("output.*") if p.is_file()), None)
+        if not output:
+            continue
+        stat = output.stat()
+        exports.append({
+            "id": folder.name,
+            "name": output.name,
+            "url": f"/api/library/exports/{folder.name}/preview",
+            "bytes": stat.st_size,
+            "updated": stat.st_mtime,
+        })
+    exports.sort(key=lambda item: item["updated"], reverse=True)
+    return {"projects": projects, "exports": exports}
+
+
+@app.get("/api/room/{rid}/preview")
+def room_preview(rid: str):
+    data = load_room(rid)
+    visual = next((a for a in data.get("assets", []) if a.get("kind") in ("image", "video")), None)
+    if not visual:
+        raise HTTPException(404, "This project has no visual preview.")
+    src = upload_path(visual.get("id", ""))
+    if visual.get("kind") == "image":
+        return FileResponse(src)
+    preview = room_dir(rid) / "preview.jpg"
+    if not preview.exists():
+        result = subprocess.run(
+            [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", "1", "-i", str(src),
+             "-frames:v", "1", "-vf", "scale=480:270:force_original_aspect_ratio=decrease",
+             "-q:v", "5", str(preview)], capture_output=True, text=True, timeout=20,
+        )
+        if result.returncode or not preview.exists():
+            raise HTTPException(404, "Could not create a project preview.")
+    return FileResponse(preview, media_type="image/jpeg")
+
+
+@app.delete("/api/room/{rid}")
+def delete_room(rid: str):
+    folder = room_dir(rid)
+    if not (folder / "project.json").exists():
+        raise HTTPException(404, "Room not found.")
+    shutil.rmtree(folder)
+    return {"deleted": True}
+
+
+@app.get("/api/library/exports/{job_id}/preview")
+def library_export_preview(job_id: str):
+    if not HEX32.fullmatch(job_id):
+        raise HTTPException(400, "Bad export id")
+    folder = WORK / "jobs" / job_id
+    output = next((p for p in folder.glob("output.*") if p.is_file()), None) if folder.is_dir() else None
+    if not output:
+        raise HTTPException(404, "Export not found.")
+    return FileResponse(output)
+
+
+@app.delete("/api/library/exports/{job_id}")
+def delete_library_export(job_id: str):
+    if not HEX32.fullmatch(job_id):
+        raise HTTPException(400, "Bad export id")
+    folder = WORK / "jobs" / job_id
+    if not folder.is_dir():
+        raise HTTPException(404, "Export not found.")
+    shutil.rmtree(folder)
+    JOBS.pop(job_id, None)
+    return {"deleted": True}
 
 
 @app.get("/api/room/{rid}")

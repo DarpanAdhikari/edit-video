@@ -2,6 +2,28 @@
 // MIT License — see the LICENSE file.
 const $ = id => document.getElementById(id);
 
+const DEFAULT_FRAME_RATE = Object.freeze({ num: 30, den: 1 });
+function normalizeFrameRate(rate) {
+  let num = Math.trunc(Number(rate?.num)), den = Math.trunc(Number(rate?.den));
+  if (!Number.isFinite(num) || !Number.isFinite(den) || num <= 0 || den <= 0) return { ...DEFAULT_FRAME_RATE };
+  let a = num, b = den;
+  while (b) [a, b] = [b, a % b];
+  num /= a; den /= a;
+  if (num / den > 240) return { ...DEFAULT_FRAME_RATE };
+  return { num, den };
+}
+function secondsToFrames(seconds, rate = DEFAULT_FRAME_RATE) {
+  const r = normalizeFrameRate(rate), value = Number(seconds) * r.num / r.den;
+  return Math.sign(value) * Math.floor(Math.abs(value) + 0.5);
+}
+function framesToSeconds(frame, rate = DEFAULT_FRAME_RATE) {
+  const r = normalizeFrameRate(rate);
+  return Math.trunc(frame) * r.den / r.num;
+}
+function snapTimeToFrame(seconds, rate = DEFAULT_FRAME_RATE) {
+  return framesToSeconds(secondsToFrames(seconds, rate), rate);
+}
+
 const SL = {
   box: [
     ['bx', 'Left (X)', -50, 100, 0, '%', 0.5],
@@ -53,6 +75,7 @@ function newTrackId() {
 }
 
 const P = {
+  frameRate: { ...DEFAULT_FRAME_RATE },
   assets: [],
   tracks: [
     { id: 1, name: 'Track 1 (Base)', muted: false, hidden: false },
@@ -66,9 +89,12 @@ const P = {
   playing: false,
   pxPerSec: 60,
   cropMode: false,
+  frameResizeMode: false,
+  frameViewScale: null,
   snap: true,
   activeDrawer: 'media',
   activeTab: 'transform',
+  motionEditId: null,
   room: ROOM_FROM_URL ? ROOM_FROM_URL.toLowerCase() : null,
   rev: 0
 };
@@ -132,8 +158,35 @@ const getAsset = id => P.assets.find(a => a.id === id);
 const getClip = id => P.clips.find(c => c.id === id);
 const getTrack = id => P.tracks.find(t => t.id === id);
 
+function sourceFrameRate(c) {
+  const asset = c?.assetId ? getAsset(c.assetId) : null;
+  return normalizeFrameRate(asset?.frame_rate || P.frameRate);
+}
+function snapProjectTime(t) { return Math.max(0, snapTimeToFrame(t, P.frameRate)); }
+function snapSourceTime(c, t) { return Math.max(0, snapTimeToFrame(t, sourceFrameRate(c))); }
+function frameDuration(rate = P.frameRate) { const r = normalizeFrameRate(rate); return r.den / r.num; }
+function formatFrameTimecode(seconds) {
+  const rate = normalizeFrameRate(P.frameRate);
+  const frame = Math.max(0, secondsToFrames(seconds, rate));
+  const nominal = Math.round(rate.num / rate.den);
+  const drop = rate.num === 30000 && rate.den === 1001 ? 2 : rate.num === 60000 && rate.den === 1001 ? 4 : 0;
+  let tcFrame = frame;
+  if (drop) {
+    const framesPer10Minutes = nominal * 600 - drop * 9;
+    const framesPerMinute = nominal * 60 - drop;
+    const tens = Math.floor(frame / framesPer10Minutes);
+    const remainder = frame % framesPer10Minutes;
+    tcFrame += drop * 9 * tens + drop * Math.min(9, Math.floor(remainder / framesPerMinute));
+  }
+  const ff = tcFrame % nominal;
+  const totalSeconds = Math.floor(tcFrame / nominal);
+  const ss = totalSeconds % 60, mm = Math.floor(totalSeconds / 60) % 60, hh = Math.floor(totalSeconds / 3600);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}${drop ? ';' : ':'}${String(ff).padStart(2, '0')}`;
+}
+
 function snapshot() {
   return JSON.stringify({
+    frameRate: P.frameRate,
     tracks: P.tracks,
     clips: P.clips,
     selId: P.selId,
@@ -153,12 +206,16 @@ function pushUndo(prevSnap) {
 
 function restoreSnap(str) {
   const s = JSON.parse(str);
+  P.frameRate = normalizeFrameRate(s.frameRate || P.frameRate);
+  $('frameRate').value = `${P.frameRate.num}/${P.frameRate.den}`;
   P.tracks = s.tracks;
   P.clips = s.clips;
   P.selId = s.selId;
   P.nextTrackId = s.nextTrackId;
   P.nextClipId = s.nextClipId;
   P.cropMode = false;
+  P.frameResizeMode = false;
+  P.frameViewScale = null;
   renderAll();
   scheduleSave();
 }
@@ -185,9 +242,24 @@ function updateHistoryButtons() {
 $('undoBtn').onclick = undo;
 $('redoBtn').onclick = redo;
 
+$('frameRate').addEventListener('change', () => {
+  const previous = snapshot();
+  const [num, den] = $('frameRate').value.split('/').map(Number);
+  P.frameRate = normalizeFrameRate({ num, den });
+  $('frameRate').value = `${P.frameRate.num}/${P.frameRate.den}`;
+  P.playhead = snapProjectTime(P.playhead);
+  for (const c of P.clips) {
+    c.at = snapProjectTime(c.at);
+    if (c.kind === 'image' || c.kind === 'text') c.duration = Math.max(frameDuration(), snapProjectTime(c.duration));
+  }
+  pushUndo(previous);
+  renderAll();
+});
+
 function clipDur(c) {
-  if (c.kind === 'image' || c.kind === 'text') return Math.max(0.1, c.duration);
-  return Math.max(0.1, ((c.out_time ?? 5) - c.in_time) / Math.max(0.25, c.speed));
+  const minDuration = frameDuration(P.frameRate);
+  if (c.kind === 'image' || c.kind === 'text') return Math.max(minDuration, c.duration);
+  return Math.max(minDuration, ((c.out_time ?? 5) - c.in_time) / Math.max(0.25, c.speed));
 }
 
 function totalDur() {
@@ -196,7 +268,7 @@ function totalDur() {
 }
 
 function makeClip(opts) {
-  return {
+  const clip = {
     id: newClipId(),
     assetId: null,
     kind: 'video',
@@ -214,10 +286,13 @@ function makeClip(opts) {
     brightness: 100, contrast: 100, saturation: 100, hue: 0, blur: 0, fade: 0,
     fx_preset: 'none', vignette: 0, grain: 0, sharpen: 0, pixelate: 0, motion: 'none',
     trans_in: 'none', trans_in_dur: 0.6, trans_out: 'none', trans_out_dur: 0.6,
+    custom_motion: null,
     speed: 1, volume: 100, mute: false,
     text: 'Title text', text_size: 6, text_color: '#ffffff', text_x: 50, text_y: 85, text_box: true,
     ...opts
   };
+  if (clip.custom_motion) clip.custom_motion = JSON.parse(JSON.stringify(clip.custom_motion));
+  return clip;
 }
 
 function trackEnd(trackId) {
@@ -258,10 +333,10 @@ function addAssetClip(asset, mode) {
   renderAll();
 }
 
-function addTextClip(preset = 'lower') {
+function addTextClip(preset = 'lower', target = null) {
   const prev = snapshot();
   if (P.tracks.length < 2) addTrack(false);
-  const trackId = P.tracks[P.tracks.length - 1].id;
+  const trackId = target?.trackId ?? P.tracks[P.tracks.length - 1].id;
   const presets = {
     title: { text: 'Main Title', text_size: 9, text_x: 50, text_y: 48, text_box: false },
     lower: { text: 'Lower Third Caption', text_size: 5.5, text_x: 50, text_y: 85, text_box: true },
@@ -273,7 +348,7 @@ function addTextClip(preset = 'lower') {
     kind: 'text',
     name: 'Text overlay',
     trackId,
-    at: P.playhead,
+    at: target?.at ?? P.playhead,
     duration: 4,
     ...cfg
   });
@@ -282,6 +357,56 @@ function addTextClip(preset = 'lower') {
   pushUndo(prev);
   selectClip(c.id);
   renderAll();
+}
+
+function parseSrtTime(value) {
+  const m = value.trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+  if (!m) return NaN;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4].padEnd(3, '0')) / 1000;
+}
+
+function parseSrt(text) {
+  return text.replace(/^\uFEFF/, '').replace(/\r/g, '').trim().split(/\n\s*\n/).map(block => {
+    const lines = block.split('\n');
+    const timeIndex = lines.findIndex(line => line.includes('-->'));
+    if (timeIndex < 0) return null;
+    const [startRaw, endRaw] = lines[timeIndex].split('-->');
+    const start = parseSrtTime(startRaw), end = parseSrtTime(endRaw.trim().split(/\s+/)[0]);
+    const text = lines.slice(timeIndex + 1).join('\n').replace(/<[^>]*>/g, '').trim();
+    return Number.isFinite(start) && Number.isFinite(end) && end > start && text ? { start, end, text } : null;
+  }).filter(Boolean);
+}
+
+async function importSrt(file) {
+  const cues = parseSrt(await file.text());
+  if (!cues.length) { msg('No valid subtitle cues found in this SRT file.'); return; }
+  const prev = snapshot();
+  if (P.tracks.length < 2) addTrack(false);
+  const trackId = P.tracks[P.tracks.length - 1].id;
+  const style = $('captionStyle').value;
+  const presets = {
+    classic: { text_size: 4.5, text_y: 87, text_box: true, text_color: '#ffffff' },
+    clean: { text_size: 4.5, text_y: 88, text_box: false, text_color: '#ffffff' },
+    bold: { text_size: 5.4, text_y: 84, text_box: true, text_color: '#ffe082' },
+    compact: { text_size: 3.8, text_y: 90, text_box: true, text_color: '#ffffff' }
+  };
+  const advanced = {
+    size: +$('captionSize').value, color: $('captionColor').value,
+    y: +$('captionY').value, box: $('captionBox').checked
+  };
+  const animation = $('captionAnimation').value;
+  cues.forEach((cue, i) => P.clips.push(makeClip({
+    kind: 'text', name: `Caption ${i + 1}`, trackId, at: snapProjectTime(cue.start),
+    duration: Math.max(frameDuration(), snapProjectTime(cue.end - cue.start)),
+    text: cue.text, text_x: 50, ...presets[style],
+    text_size: advanced.size, text_color: advanced.color, text_y: advanced.y, text_box: advanced.box,
+    trans_in: animation, trans_out: animation, trans_in_dur: 0.22, trans_out_dur: 0.18
+  })));
+  pushUndo(prev);
+  P.activeDrawer = 'captions';
+  P.selId = P.clips[P.clips.length - cues.length].id;
+  renderAll();
+  msg(`Imported ${cues.length} captions from ${file.name}.`);
 }
 
 function addTrack(record = true) {
@@ -304,6 +429,7 @@ function removeTrack(trackId) {
 
 function selectClip(id) {
   P.selId = id;
+  if (P.motionEditId && P.motionEditId !== id) P.motionEditId = null;
   if (!id) P.cropMode = false;
   syncInspector();
   updateToolbarButtons();
@@ -354,36 +480,275 @@ document.querySelectorAll('#inspTabs .tab-btn').forEach(btn => {
   btn.onclick = () => setInspectorTab(btn.dataset.tab);
 });
 
-// Canvas sizing
-function projectAspect() {
-  const cw = +$('width').value | 0;
-  const ch = +$('height').value | 0;
-  if (cw > 0 && ch > 0) return cw / ch;
-  const vis = P.clips.find(c => c.kind === 'video' || c.kind === 'image');
-  if (vis) {
-    const a = getAsset(vis.assetId);
-    if (a && a.width && a.height) return a.width / a.height;
+// Canvas sizing & visual output-frame resize
+function canvasVisible() {
+  return P.assets.length > 0 || P.clips.length > 0;
+}
+
+function evenPx(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 2;
+  return Math.max(2, Math.round(n / 2) * 2);
+}
+
+function firstCanvasClip() {
+  return [...P.clips]
+    .filter(c => (c.kind === 'video' || c.kind === 'image') && !getTrack(c.trackId)?.hidden)
+    .sort((a, b) => (+a.trackId || 0) - (+b.trackId || 0) || a.at - b.at)[0] || null;
+}
+
+// Mirrors the backend's "Original size" fallback: the first visible clip,
+// after crop/zoom/rotation, capped so its longest side is 1920 px.
+function originalCanvasSize() {
+  const clip = firstCanvasClip();
+  const asset = clip && getAsset(clip.assetId);
+  const aw = Number(asset?.width) || 0;
+  const ah = Number(asset?.height) || 0;
+  if (aw > 0 && ah > 0) {
+    const cx = Math.max(0, (clip.crop_x ?? 0) / 100);
+    const cy = Math.max(0, (clip.crop_y ?? 0) / 100);
+    const cw = Math.min(Math.max(0.05, (clip.crop_w ?? 100) / 100), 1 - cx);
+    const ch = Math.min(Math.max(0.05, (clip.crop_h ?? 100) / 100), 1 - cy);
+    const z = Math.max(1, (clip.zoom ?? 100) / 100);
+    let pxW = aw * cw / z, pxH = ah * ch / z;
+    if (Math.abs(clip.rotate || 0) % 180 !== 0) [pxW, pxH] = [pxH, pxW];
+    const k = Math.min(1, 1920 / Math.max(pxW, pxH));
+    return { w: evenPx(pxW * k), h: evenPx(pxH * k) };
   }
-  return 16 / 9;
+  return { w: 1920, h: 1080 };
+}
+
+function effectiveCanvasSize() {
+  const w = Math.round(+$('width').value);
+  const h = Math.round(+$('height').value);
+  if (w > 0 && h > 0) return { w, h };
+  return originalCanvasSize();
+}
+
+function gcdInt(a, b) {
+  a = Math.abs(Math.round(a)); b = Math.abs(Math.round(b));
+  while (b) [a, b] = [b, a % b];
+  return a || 1;
+}
+
+function aspectLabel(w, h) {
+  w = Math.max(1, Math.round(w)); h = Math.max(1, Math.round(h));
+  const g = gcdInt(w, h), aw = w / g, ah = h / g;
+  if (aw <= 50 && ah <= 50) return `${aw}:${ah}`;
+  return w >= h ? `${(w / h).toFixed(2)}:1` : `1:${(h / w).toFixed(2)}`;
 }
 
 function layoutCanvas() {
   const stage = $('stageWrap');
   const canvas = $('canvas');
-  const showCanvas = P.assets.length > 0 || P.clips.length > 0;
+  const showCanvas = canvasVisible();
   $('drop').hidden = showCanvas;
   canvas.hidden = !showCanvas;
-  if (!showCanvas) return;
+  if (!showCanvas) { syncFrameResizeUI(); return; }
 
   const maxW = Math.max(200, stage.clientWidth - 32);
   const maxH = Math.max(160, stage.clientHeight - 32);
-  const ar = projectAspect();
-  let w = maxW, h = w / ar;
-  if (h > maxH) { h = maxH; w = h * ar; }
-  canvas.style.width = Math.round(w) + 'px';
-  canvas.style.height = Math.round(h) + 'px';
+  const size = effectiveCanvasSize();
+  let w, h;
+  if (P.frameViewScale > 0) {
+    // Keep the size the user dragged, clamped to the available stage.
+    w = size.w * P.frameViewScale;
+    h = size.h * P.frameViewScale;
+    const fit = Math.min(1, maxW / w, maxH / h);
+    w *= fit; h *= fit;
+  } else {
+    const ar = size.w / Math.max(1, size.h);
+    w = maxW; h = w / ar;
+    if (h > maxH) { h = maxH; w = h * ar; }
+  }
+  canvas.style.width = Math.round(Math.max(8, w)) + 'px';
+  canvas.style.height = Math.round(Math.max(8, h)) + 'px';
   canvas.style.background = $('bg').value;
+  syncFrameResizeUI();
 }
+
+function updateFrameLabels(size = null) {
+  const s = size || effectiveCanvasSize();
+  const text = `${aspectLabel(s.w, s.h)} · ${s.w}×${s.h}`;
+  const chipText = $('frameChipText');
+  if (chipText) chipText.textContent = text;
+  const badge = $('frameSizeBadge');
+  if (badge) badge.textContent = text;
+}
+
+function positionFrameOverlay() {
+  const ov = $('frameOverlay'), canvas = $('canvas'), stage = $('stageWrap');
+  if (!ov || !canvas || !stage) return;
+  if (!P.frameResizeMode || canvas.hidden) { ov.hidden = true; return; }
+  const cr = canvas.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  ov.hidden = false;
+  ov.style.left = (cr.left - sr.left) + 'px';
+  ov.style.top = (cr.top - sr.top) + 'px';
+  ov.style.width = Math.max(1, cr.width) + 'px';
+  ov.style.height = Math.max(1, cr.height) + 'px';
+}
+
+function syncFrameResizeUI() {
+  const show = canvasVisible();
+  if (!show) P.frameResizeMode = false;
+  const on = show && P.frameResizeMode;
+
+  const chip = $('frameChip');
+  if (chip) {
+    chip.hidden = !show || on;
+    chip.classList.toggle('active', on);
+  }
+  const btn = $('frameResizeBtn');
+  if (btn) {
+    btn.hidden = !show;
+    btn.classList.toggle('active', on);
+    btn.textContent = on ? 'Done resizing' : 'Resize frame';
+  }
+  const side = $('frameResizeBtnSide');
+  if (side) {
+    side.disabled = !show;
+    side.classList.toggle('active', on);
+    side.textContent = on ? 'Done resizing frame' : 'Resize frame visually';
+  }
+  const fit = $('fitFrameBtn');
+  if (fit) fit.disabled = !show || !(P.frameViewScale > 0);
+  const custom = document.querySelector('#ratioPills [data-ratio="custom"]');
+  if (custom) custom.disabled = !show;
+
+  updateFrameLabels();
+  positionFrameOverlay();
+  syncRatioPills();
+}
+
+function setFrameResizeMode(on) {
+  on = !!on;
+  if (on && !canvasVisible()) { msg('Import media first to resize the frame.'); return; }
+  if (on === P.frameResizeMode) { syncFrameResizeUI(); return; }
+  P.frameResizeMode = on;
+  if (on) {
+    P.cropMode = false;
+    const c = getClip(P.selId);
+    if (c) updateLayerGeometry(c);
+    msg('Drag the frame edges or corners. Corner drags keep the ratio; hold Shift to free it.');
+  } else {
+    syncPresetSelect();
+    msg('Frame resize finished.');
+  }
+  syncInspector();
+  syncRatioPills();
+  syncFrameResizeUI();
+}
+
+function syncPresetSelect() {
+  const cur = `${Math.round(+$('width').value) || 0}x${Math.round(+$('height').value) || 0}`;
+  const select = $('preset');
+  select.value = [...select.options].some(o => o.value === cur) ? cur : 'custom';
+}
+
+const FRAME_MIN_DISPLAY = 64;
+const FRAME_MAX_PX = 7680;
+
+function beginFrameResize(e, handle) {
+  if (!P.frameResizeMode || e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+
+  const canvas = $('canvas');
+  const stage = $('stageWrap');
+  const startRect = canvas.getBoundingClientRect();
+  const startSize = effectiveCanvasSize();
+  if (startRect.width < 1 || startRect.height < 1) return;
+
+  const startX = e.clientX, startY = e.clientY;
+  const startW = startRect.width, startH = startRect.height;
+  const startPxW = startSize.w, startPxH = startSize.h;
+  const stageW = Math.max(FRAME_MIN_DISPLAY, stage.clientWidth - 32);
+  const stageH = Math.max(FRAME_MIN_DISPLAY, stage.clientHeight - 32);
+  const maxPxW = Math.min(FRAME_MAX_PX, startPxW * stageW / startW);
+  const maxPxH = Math.min(FRAME_MAX_PX, startPxH * stageH / startH);
+  const minPxW = Math.max(2, startPxW * FRAME_MIN_DISPLAY / startW);
+  const minPxH = Math.max(2, startPxH * FRAME_MIN_DISPLAY / startH);
+  const corner = handle.length === 2;
+  let moved = false;
+  let lastW = startPxW, lastH = startPxH;
+
+  const onMove = ev => {
+    const dx = ev.clientX - startX, dy = ev.clientY - startY;
+    let dw = 0, dh = 0;
+    if (handle.includes('e')) dw = dx;
+    if (handle.includes('w')) dw = -dx;
+    if (handle.includes('s')) dh = dy;
+    if (handle.includes('n')) dh = -dy;
+
+    let w = startPxW + dw * startPxW / startW;
+    let h = startPxH + dh * startPxH / startH;
+    const lock = corner && !ev.shiftKey;
+    if (lock) {
+      const sx = w / startPxW, sy = h / startPxH;
+      let s = Math.abs(sx - 1) >= Math.abs(sy - 1) ? sx : sy;
+      const minS = Math.max(minPxW / startPxW, minPxH / startPxH);
+      const maxS = Math.min(maxPxW / startPxW, maxPxH / startPxH);
+      s = Math.max(minS, Math.min(maxS, s));
+      w = startPxW * s;
+      h = startPxH * s;
+    } else {
+      w = Math.max(minPxW, Math.min(maxPxW, w));
+      h = Math.max(minPxH, Math.min(maxPxH, h));
+    }
+    w = evenPx(w);
+    h = evenPx(h);
+    if (w === startPxW && h === startPxH && !moved) return;
+    moved = true;
+    lastW = w;
+    lastH = h;
+
+    const dispW = w / startPxW * startW;
+    const dispH = h / startPxH * startH;
+    canvas.style.width = Math.round(dispW) + 'px';
+    canvas.style.height = Math.round(dispH) + 'px';
+    canvas.style.transform = `translate(${(dispW - startW) / 2}px, ${(dispH - startH) / 2}px)`;
+    for (const c of P.clips) {
+      if (mediaPool.get(c.id)?.layerEl) updateLayerGeometry(c);
+    }
+    updateFrameLabels({ w, h });
+    positionFrameOverlay();
+    const ratioNote = lock ? ' · ratio locked' : corner ? ' · free ratio' : '';
+    msg(`Frame ${w}×${h} · ${aspectLabel(w, h)}${ratioNote}`);
+  };
+
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    window.removeEventListener('blur', onUp);
+    canvas.style.transform = '';
+    if (!moved) { positionFrameOverlay(); return; }
+    P.frameViewScale = startW / startPxW;
+    $('width').value = lastW;
+    $('height').value = lastH;
+    syncPresetSelect();
+    syncRatioPills();
+    renderStageLayers();
+    scheduleSave();
+    msg(`Frame set to ${lastW}×${lastH} · ${aspectLabel(lastW, lastH)}`);
+  };
+
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  window.addEventListener('blur', onUp);
+}
+
+document.querySelectorAll('#frameOverlay .frame-handle').forEach(handle => {
+  handle.addEventListener('mousedown', e => beginFrameResize(e, handle.dataset.frameHandle));
+});
+$('frameChip').onclick = () => setFrameResizeMode(true);
+$('frameResizeBtn').onclick = () => setFrameResizeMode(!P.frameResizeMode);
+$('frameResizeBtnSide').onclick = () => setFrameResizeMode(!P.frameResizeMode);
+$('fitFrameBtn').onclick = () => {
+  P.frameViewScale = null;
+  renderStageLayers();
+  msg('Preview fitted to stage.');
+};
 
 // Stage DOM & sync
 function syncStageMediaPool() {
@@ -450,8 +815,248 @@ function renderStageLayers() {
     canvas.appendChild(entry.layerEl);
     updateLayerGeometry(c);
   }
+  renderMotionPath();
   updateStageAt(P.playhead, true);
 }
+
+function renderMotionPath() {
+  const canvas = $('canvas');
+  canvas.querySelectorAll('.motion-point, .motion-path-line').forEach(el => el.remove());
+  let c = getClip(P.motionEditId);
+  if (P.motionEditId && !c?.custom_motion) { P.motionEditId = null; c = null; }
+  canvas.classList.toggle('motion-editing', !!c);
+  if (!c?.custom_motion?.points?.length) return;
+  const points = c.custom_motion.points;
+  if (points.length > 1) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'motion-path-line');
+    svg.setAttribute('viewBox', '0 0 100 100');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    line.setAttribute('points', points.map(p => `${p.x},${p.y}`).join(' '));
+    svg.appendChild(line); canvas.appendChild(svg);
+  }
+  points.forEach((p, i) => {
+    const dot = document.createElement('button');
+    dot.type = 'button'; dot.className = 'motion-point'; dot.textContent = String(i + 1);
+    dot.style.left = p.x + '%'; dot.style.top = p.y + '%';
+    dot.title = `Point ${i + 1} · ${(+p.t).toFixed(2)}s`;
+    dot.onpointerdown = e => {
+      e.preventDefault(); e.stopPropagation();
+      const before = snapshot();
+      const move = ev => {
+        const r = canvas.getBoundingClientRect();
+        p.x = Math.max(0, Math.min(100, (ev.clientX - r.left) / r.width * 100));
+        p.y = Math.max(0, Math.min(100, (ev.clientY - r.top) / r.height * 100));
+        dot.style.left = p.x + '%'; dot.style.top = p.y + '%';
+        const line = canvas.querySelector('.motion-path-line polyline');
+        if (line) line.setAttribute('points', points.map(q => `${q.x},${q.y}`).join(' '));
+        updateStageAt(P.playhead); renderMotionPointList();
+      };
+      const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); pushUndo(before); scheduleSave(); };
+      window.addEventListener('pointermove', move); window.addEventListener('pointerup', up, { once: true });
+    };
+    canvas.appendChild(dot);
+  });
+}
+
+function motionSpan(m) {
+  const pts = m?.points || [];
+  if (pts.length < 2) return Math.max(0.1, m?.duration || 0.1);
+  return Math.max(0.1, pts[pts.length - 1].t - pts[0].t);
+}
+
+// Keep the overall travel time equal to the sum of the P-to-P segments.
+function syncMotionSpan(c) {
+  const m = c?.custom_motion;
+  if (m?.points?.length >= 2) m.duration = motionSpan(m);
+}
+
+function renderMotionPointList() {
+  const c = getClip(P.selId), host = $('motionPoints');
+  host.replaceChildren();
+  if (!c?.custom_motion) return;
+  const points = c.custom_motion.points;
+  const maxTime = clipDur(c);
+  const lastT = points.at(-1).t;
+  points.forEach((point, i) => {
+    const row = document.createElement('div'); row.className = 'motion-point-row';
+    const label = document.createElement('span'); label.textContent = `P${i + 1}`;
+    const input = (value, title, min, max, step, key) => {
+      const field = document.createElement('input'); field.type = 'number'; field.min = String(min); field.max = String(max); field.step = String(step); field.value = (+value).toFixed(1); field.title = title;
+      field.onchange = () => {
+        const before = snapshot();
+        point[key] = Math.max(min, Math.min(max, +field.value || 0));
+        if (key === 't') {
+          c.custom_motion.points.sort((a, b) => a.t - b.t);
+          syncMotionSpan(c);
+        }
+        renderMotionPointList(); renderMotionPath(); updateStageAt(P.playhead); syncInspector(); pushUndo(before); scheduleSave();
+      };
+      return field;
+    };
+    row.append(label,
+      input(point.t, 'Time from clip start (seconds)', 0, maxTime, 0.1, 't'),
+      input(point.x, 'Horizontal position (%)', 0, 100, 0.5, 'x'),
+      input(point.y, 'Vertical position (%)', 0, 100, 0.5, 'y'));
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'sm'; remove.textContent = '×'; remove.title = 'Remove point';
+    remove.disabled = points.length <= 2;
+    remove.onclick = () => {
+      const before = snapshot();
+      points.splice(i, 1);
+      syncMotionSpan(c);
+      renderMotionPointList(); renderMotionPath(); updateStageAt(P.playhead); syncInspector(); pushUndo(before); scheduleSave();
+    };
+    row.appendChild(remove); host.appendChild(row);
+
+    if (i < points.length - 1) {
+      const next = points[i + 1];
+      const oldGap = Math.max(0.01, next.t - point.t);
+      const laterGaps = Math.max(0, lastT - next.t);
+      const maxGap = Math.max(0.1, maxTime - point.t - laterGaps);
+      const seg = document.createElement('div'); seg.className = 'motion-segment-row';
+      const segLabel = document.createElement('span'); segLabel.className = 'motion-segment-label';
+      segLabel.textContent = `P${i + 1} → P${i + 2}`;
+      const field = document.createElement('input');
+      field.type = 'number'; field.min = '0.1'; field.max = String(+maxGap.toFixed(1)); field.step = '0.1';
+      field.value = oldGap.toFixed(1);
+      field.title = `Travel time from P${i + 1} to P${i + 2} (seconds)`;
+      field.onchange = () => {
+        const before = snapshot();
+        const gap = Math.max(0.1, Math.min(maxGap, +field.value || oldGap));
+        const delta = gap - oldGap;
+        next.t = point.t + gap;
+        for (let j = i + 2; j < points.length; j++) points[j].t += delta;
+        syncMotionSpan(c);
+        renderMotionPointList(); renderMotionPath(); updateStageAt(P.playhead); syncInspector(); pushUndo(before); scheduleSave();
+      };
+      const suffix = document.createElement('span'); suffix.textContent = 's';
+      seg.append(segLabel, field, suffix);
+      host.appendChild(seg);
+    }
+  });
+}
+
+function motionPosition(c, localT) {
+  const motion = c.custom_motion, pts = motion?.points;
+  if (!motion?.enabled || !pts || pts.length < 2) return null;
+  const first = pts[0].t, last = pts[pts.length - 1].t;
+  const span = Math.max(0.01, motion.duration || last - first);
+  let t = Math.max(0, localT);
+  if (motion.mode === 'loop') t = first + (t % span);
+  else if (motion.mode === 'reverse') t = first + span - (t % span);
+  else if (motion.mode === 'pingpong') { const cycle = t % (span * 2); t = first + (cycle <= span ? cycle : span * 2 - cycle); }
+  else t = first + Math.min(span, t);
+  if (t <= first) return pts[0];
+  if (t >= last) return pts[pts.length - 1];
+  let b = pts.findIndex(p => p.t >= t);
+  if (b <= 0) return pts[0];
+  const a = pts[b - 1], next = pts[b], f = (t - a.t) / Math.max(0.001, next.t - a.t);
+  return { x: a.x + (next.x - a.x) * f, y: a.y + (next.y - a.y) * f };
+}
+
+function createMotionPath(c) {
+  if (!c.custom_motion) c.custom_motion = { enabled: true, mode: 'once', duration: clipDur(c), points: [
+    { t: 0, x: c.x, y: c.y }, { t: Math.max(0.1, clipDur(c)), x: c.x, y: c.y }
+  ] };
+  c.custom_motion.enabled = true;
+}
+
+function addMotionWaypoint(c, position = null) {
+  if (!c || c.kind !== 'image') return;
+  const before = snapshot(), hadMotion = !!c.custom_motion; createMotionPath(c);
+  const duration = Math.max(0.1, Math.min(clipDur(c), c.custom_motion.duration || clipDur(c)));
+  const points = c.custom_motion.points;
+  const occupied = points.map(p => p.t);
+  const targetT = Math.max(0, Math.min(duration, P.playhead - c.at));
+  let best = null;
+  let nextPosition = position;
+  if (position) {
+    for (let i = 0; i <= Math.floor(duration * 10); i++) {
+      const candidate = Math.min(duration, i / 10);
+      if (occupied.some(t => Math.abs(t - candidate) < 0.075)) continue;
+      if (best === null || Math.abs(candidate - targetT) < Math.abs(best - targetT)) best = candidate;
+    }
+  } else {
+    // Keep the Add button chronological: insert after the latest waypoint and
+    // before the endpoint, instead of choosing a free slot near the playhead.
+    const previous = points.length > 2 ? points[points.length - 2] : points[0];
+    const endpoint = points[points.length - 1];
+    const middleT = (previous.t + endpoint.t) / 2;
+    for (let i = 0; i <= Math.floor(duration * 10); i++) {
+      const candidate = Math.min(duration, i / 10);
+      if (candidate <= previous.t + 0.075 || candidate >= endpoint.t - 0.075) continue;
+      if (occupied.some(t => Math.abs(t - candidate) < 0.075)) continue;
+      if (best === null || Math.abs(candidate - middleT) < Math.abs(best - middleT)) best = candidate;
+    }
+    nextPosition = {
+      x: (previous.x + endpoint.x) / 2,
+      y: (previous.y + endpoint.y) / 2
+    };
+  }
+  if (best === null) {
+    if (!hadMotion) c.custom_motion = null;
+    msg('No free waypoint time. Increase the clip duration or edit an existing point.'); return;
+  }
+  const pos = nextPosition || motionPosition(c, best) || { x: c.x, y: c.y };
+  c.custom_motion.points.push({ t: best, x: pos.x, y: pos.y });
+  c.custom_motion.points.sort((a, b) => a.t - b.t);
+  P.motionEditId = c.id; setInspectorTab('animation');
+  renderMotionPointList(); renderMotionPath(); syncInspector(); pushUndo(before); scheduleSave();
+}
+
+$('motionEditBtn').onclick = () => {
+  const c = getClip(P.selId); if (!c || c.kind !== 'image') return;
+  const before = snapshot(); createMotionPath(c);
+  P.motionEditId = P.motionEditId === c.id ? null : c.id;
+  if (P.motionEditId) setInspectorTab('animation');
+  renderMotionPath(); syncInspector(); pushUndo(before); scheduleSave();
+};
+$('motionAddPointBtn').onclick = $('motionAddPointSideBtn').onclick = () => addMotionWaypoint(getClip(P.selId));
+$('clearMotionBtn').onclick = () => {
+  const c = getClip(P.selId); if (!c?.custom_motion) return;
+  const before = snapshot(); c.custom_motion = null; P.motionEditId = null; setInspectorTab('transform');
+  renderMotionPointList(); renderMotionPath(); updateStageAt(P.playhead); syncInspector(); pushUndo(before);
+};
+const MOTION_MODE_LABELS = {
+  once: 'Once', loop: 'Repeat forward', reverse: 'Repeat backward', pingpong: 'Repeat both ways'
+};
+
+$('motionMode').addEventListener('change', () => {
+  const c = getClip(P.selId);
+  if (!c?.custom_motion) { syncInspector(); return; }
+  const mode = $('motionMode').value;
+  if (!MOTION_MODE_LABELS[mode]) { syncInspector(); return; }
+  if (c.custom_motion.mode === mode) { syncInspector(); return; }
+  const before = snapshot();
+  c.custom_motion.mode = mode;
+  syncInspector();
+  updateStageAt(P.playhead, true);
+  pushUndo(before);
+  scheduleSave();
+  msg(`Motion playback: ${MOTION_MODE_LABELS[mode]}`);
+});
+$('motionDuration').onchange = () => {
+  const c = getClip(P.selId), m = c?.custom_motion; if (!m) return;
+  const before = snapshot();
+  const start = m.points[0].t;
+  const available = Math.max(0.1, clipDur(c) - start);
+  const old = Math.max(0.1, m.duration || motionSpan(m));
+  const raw = +$('motionDuration').value;
+  const next = Math.max(0.1, Math.min(available, Number.isFinite(raw) && raw > 0 ? raw : old));
+  m.points.forEach(p => { p.t = start + (p.t - start) * next / old; });
+  m.duration = next; m.points.sort((a, b) => a.t - b.t);
+  renderMotionPointList(); renderMotionPath(); updateStageAt(P.playhead); syncInspector(); pushUndo(before); scheduleSave();
+};
+$('canvas').addEventListener('click', e => {
+  const c = getClip(P.motionEditId);
+  if (!c || e.target.closest('.motion-point')) return;
+  const r = $('canvas').getBoundingClientRect();
+  addMotionWaypoint(c, {
+    x: Math.max(0, Math.min(100, (e.clientX - r.left) / r.width * 100)),
+    y: Math.max(0, Math.min(100, (e.clientY - r.top) / r.height * 100))
+  });
+});
 
 function buildCssFilter(c) {
   let f = `brightness(${c.brightness}%) contrast(${c.contrast}%) saturate(${c.saturation}%) hue-rotate(${c.hue}deg) blur(${c.blur / 3}px)`;
@@ -631,6 +1236,9 @@ function applyLiveMotionAndTransitions(c, entry, t) {
   }
 
   entry.layerEl.style.opacity = (c.opacity / 100) * opMul;
+  const pos = c.kind === 'image' ? motionPosition(c, localT) : null;
+  entry.layerEl.style.left = (pos?.x ?? c.x) + '%';
+  entry.layerEl.style.top = (pos?.y ?? c.y) + '%';
   const clipEl = entry.layerEl.querySelector('.layer-clip');
   if (clipEl) {
     clipEl.style.clipPath = clipPath || 'none';
@@ -652,7 +1260,9 @@ function applyLiveMotionAndTransitions(c, entry, t) {
 
 function updateStageAt(t, forceSeek = false) {
   const dur = totalDur();
-  $('timeReadout').textContent = `${t.toFixed(1)}s / ${dur.toFixed(1)}s`;
+  const frame = secondsToFrames(t, P.frameRate);
+  const endFrame = secondsToFrames(dur, P.frameRate);
+  $('timeReadout').textContent = `F${frame} · ${formatFrameTimecode(t)} · ${t.toFixed(3)}s / ${dur.toFixed(3)}s (${endFrame}f)`;
   $('playhead').style.left = (TRACK_HDR_W + t * P.pxPerSec) + 'px';
 
   for (const c of P.clips) {
@@ -693,9 +1303,11 @@ function updateStageAt(t, forceSeek = false) {
 // Stage mouse interactions
 function attachStageLayerEvents(layer, cid) {
   layer.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     const c = getClip(cid);
     if (!c) return;
+    if (P.motionEditId === cid) return;
     if (P.selId !== cid) selectClip(cid);
 
     const prev = snapshot();
@@ -843,6 +1455,7 @@ function renderAssets() {
   for (const a of P.assets) {
     const card = document.createElement('div');
     card.className = 'asset-card';
+    card.dataset.assetId = a.id;
     card.draggable = true;
     card.ondragstart = e => e.dataTransfer.setData('text/asset-id', a.id);
 
@@ -901,6 +1514,7 @@ function renderTimeline() {
     row.className = 'tl-track';
     const hdr = document.createElement('div');
     hdr.className = 'tl-track-hdr';
+    hdr.dataset.trackId = tr.id;
     hdr.innerHTML = `
       <div class="tl-track-title">
         <span>${tr.name}</span>
@@ -948,6 +1562,7 @@ function renderTimeline() {
       const blk = document.createElement('div');
       const kindCls = c.kind === 'image' ? 'img' : c.kind === 'audio' ? 'aud' : c.kind === 'text' ? 'txt' : '';
       blk.className = `clip-block ${kindCls} ${c.id === P.selId ? 'sel' : ''}`;
+      blk.dataset.clipId = c.id;
       const d = clipDur(c);
       const wPx = Math.max(20, d * P.pxPerSec);
       blk.style.left = (c.at * P.pxPerSec) + 'px';
@@ -971,20 +1586,22 @@ function renderTimeline() {
 }
 
 function snapTime(t, ignoreId) {
-  if (!P.snap) return Math.max(0, Math.round(t * 20) / 20);
+  const frameSnapped = snapProjectTime(t);
+  if (!P.snap) return frameSnapped;
   const pts = [0, P.playhead];
   for (const c of P.clips) {
     if (c.id === ignoreId) continue;
     pts.push(c.at, c.at + clipDur(c));
   }
   for (const p of pts) {
-    if (Math.abs(t - p) < 0.14) return p;
+    if (Math.abs(frameSnapped - p) <= Math.max(frameDuration() * 1.5, 0.02)) return snapProjectTime(p);
   }
-  return Math.max(0, Math.round(t * 20) / 20);
+  return frameSnapped;
 }
 
 function attachClipBlockEvents(blk, c) {
   blk.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     selectClip(c.id);
     const prev = snapshot();
@@ -994,25 +1611,28 @@ function attachClipBlockEvents(blk, c) {
     const origAt = c.at, origIn = c.in_time, origOut = c.out_time, origDur = c.duration;
     const asset = c.assetId ? getAsset(c.assetId) : null;
     const maxSrc = asset ? asset.duration : 600;
+      const minSrcStep = frameDuration(sourceFrameRate(c));
+      const minTlStep = frameDuration(P.frameRate);
 
     const onMove = ev => {
       const dt = (ev.clientX - startX) / P.pxPerSec;
       if (isLeft) {
         if (c.kind === 'video' || c.kind === 'audio') {
-          const maxDt = ((origOut - origIn) / c.speed) - 0.2;
+          const maxDt = ((origOut - origIn) / c.speed) - minTlStep;
           const clamped = Math.max(-origAt, Math.max(-origIn / c.speed, Math.min(maxDt, dt)));
-          c.at = Math.max(0, Math.round((origAt + clamped) * 20) / 20);
-          c.in_time = Math.max(0, Math.round((origIn + clamped * c.speed) * 20) / 20);
+          c.at = snapProjectTime(origAt + clamped);
+          const actualDelta = c.at - origAt;
+          c.in_time = Math.max(0, Math.min(origOut - minSrcStep, snapSourceTime(c, origIn + actualDelta * c.speed)));
         } else {
-          const clamped = Math.max(-origAt, Math.min(origDur - 0.2, dt));
-          c.at = Math.max(0, Math.round((origAt + clamped) * 20) / 20);
-          c.duration = Math.max(0.2, Math.round((origDur - clamped) * 20) / 20);
+          const clamped = Math.max(-origAt, Math.min(origDur - minTlStep, dt));
+          c.at = snapProjectTime(origAt + clamped);
+          c.duration = Math.max(minTlStep, snapProjectTime(origDur - (c.at - origAt)));
         }
       } else if (isRight) {
         if (c.kind === 'video' || c.kind === 'audio') {
-          c.out_time = Math.max(c.in_time + 0.2 * c.speed, Math.min(maxSrc, Math.round((origOut + dt * c.speed) * 20) / 20));
+          c.out_time = Math.max(c.in_time + minSrcStep, Math.min(maxSrc, snapSourceTime(c, origOut + dt * c.speed)));
         } else {
-          c.duration = Math.max(0.2, Math.round((origDur + dt) * 20) / 20);
+          c.duration = Math.max(minTlStep, snapProjectTime(origDur + dt));
         }
       } else {
         c.at = snapTime(Math.max(0, origAt + dt), c.id);
@@ -1041,9 +1661,9 @@ function attachClipBlockEvents(blk, c) {
 $('tlRuler').addEventListener('mousedown', e => {
   const scrub = ev => {
     const rect = $('tlRuler').getBoundingClientRect();
-    const t = Math.max(0, Math.min(Math.max(0.1, totalDur()), (ev.clientX - rect.left) / P.pxPerSec));
-    P.playhead = t;
-    updateStageAt(t, true);
+    const t = Math.max(0, Math.min(Math.max(frameDuration(), totalDur()), (ev.clientX - rect.left) / P.pxPerSec));
+    P.playhead = snapProjectTime(t);
+    updateStageAt(P.playhead, true);
   };
   scrub(e);
   const onMove = ev => scrub(ev);
@@ -1098,8 +1718,14 @@ function togglePlay() {
 }
 
 $('playBtn').onclick = togglePlay;
-$('stepBackBtn').onclick = () => { P.playhead = Math.max(0, P.playhead - 0.1); updateStageAt(P.playhead, true); };
-$('stepFwdBtn').onclick = () => { P.playhead = Math.min(totalDur(), P.playhead + 0.1); updateStageAt(P.playhead, true); };
+function stepPlayheadFrames(delta) {
+  const current = secondsToFrames(P.playhead, P.frameRate);
+  const end = secondsToFrames(totalDur(), P.frameRate);
+  P.playhead = framesToSeconds(Math.max(0, Math.min(end, current + delta)), P.frameRate);
+  updateStageAt(P.playhead, true);
+}
+$('stepBackBtn').onclick = () => stepPlayheadFrames(-1);
+$('stepFwdBtn').onclick = () => stepPlayheadFrames(1);
 
 document.addEventListener('keydown', e => {
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
@@ -1111,7 +1737,14 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !typing) {
     e.preventDefault(); redo(); return;
   }
+  if (e.key === 'Escape' && P.frameResizeMode) {
+    e.preventDefault();
+    setFrameResizeMode(false);
+    return;
+  }
   if (typing) return;
+  if (e.key === ',') { e.preventDefault(); stepPlayheadFrames(-1); return; }
+  if (e.key === '.') { e.preventDefault(); stepPlayheadFrames(1); return; }
   if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
   if (e.key.toLowerCase() === 's') { e.preventDefault(); $('splitBtn').click(); }
   if (e.key === 'Delete' || e.key === 'Backspace') { deleteSelected(); }
@@ -1128,6 +1761,10 @@ function syncInspector() {
 
   if (!c) {
     $('inspTitle').textContent = 'Inspector';
+    $('motionEditBtn').disabled = true; $('motionAddPointBtn').disabled = true;
+    $('motionAddPointSideBtn').disabled = true; $('clearMotionBtn').disabled = true;
+    $('motionHelp').textContent = 'Select an image clip on the timeline to create a motion path.';
+    renderMotionPointList();
     return;
   }
   const tr = getTrack(c.trackId);
@@ -1141,15 +1778,21 @@ function syncInspector() {
   document.querySelector('[data-tab="crop"]').hidden = !isVis;
   document.querySelector('[data-tab="color"]').hidden = !isVis;
   document.querySelector('[data-tab="text"]').hidden = !isTxt;
+  document.querySelector('[data-tab="animation"]').hidden = !(c.kind === 'image' && !!c.custom_motion);
   document.querySelector('[data-tab="audio"]').hidden = false;
 
   // Ensure active tab is valid for clip kind
   if (isAud && P.activeTab !== 'audio') setInspectorTab('audio');
   else if (isTxt && !['text', 'audio'].includes(P.activeTab)) setInspectorTab('text');
   else if (isVis && P.activeTab === 'text') setInspectorTab('transform');
+  else if (!(c.kind === 'image' && c.custom_motion) && P.activeTab === 'animation') setInspectorTab('transform');
   else setInspectorTab(P.activeTab);
 
   $('g-snd').hidden = !(c.kind === 'video' || isAud);
+  $('motionEditBtn').disabled = c.kind !== 'image';
+  $('motionAddPointBtn').disabled = c.kind !== 'image';
+  $('motionAddPointSideBtn').disabled = c.kind !== 'image' || !c.custom_motion;
+  $('clearMotionBtn').disabled = !c.custom_motion;
 
   $('bx').value = c.x; $('by').value = c.y; $('bw').value = c.w; $('bh').value = c.h; $('op').value = c.opacity;
   $('fit').value = c.fit;
@@ -1161,6 +1804,17 @@ function syncInspector() {
   $('fxPreset').value = c.fx_preset; $('motion').value = c.motion;
   $('transIn').value = c.trans_in; $('transInDur').value = c.trans_in_dur;
   $('transOut').value = c.trans_out; $('transOutDur').value = c.trans_out_dur;
+  $('motionMode').value = c.custom_motion?.mode || 'once';
+  $('motionDuration').value = c.custom_motion?.duration || clipDur(c);
+  $('motionDuration').max = Math.max(0.1, clipDur(c) - (c.custom_motion?.points?.[0]?.t || 0));
+  $('motionEditBtn').textContent = P.motionEditId === c.id ? 'Finish editing' : (c.custom_motion ? 'Edit path' : 'Create path');
+  $('motionHelp').textContent = c.kind !== 'image'
+    ? 'Select an image clip on the timeline to create a motion path.'
+    : P.motionEditId === c.id
+      ? 'Move the playhead, then add a waypoint or click the preview. Drag numbered points to position them.'
+      : c.custom_motion ? `${c.custom_motion.points.length} points · open Animation to set timing and repeat.`
+        : 'Create a custom motion path for the selected image clip.';
+  renderMotionPointList();
 
   for (const [id, key] of FX_DRAWER_SL) {
     $(id).value = c[key];
@@ -1175,11 +1829,15 @@ function syncInspector() {
   });
 
   $('cAt').value = c.at.toFixed(2);
+  $('cAt').step = frameDuration().toFixed(6);
   $('cDurWrap').hidden = !(c.kind === 'image' || c.kind === 'text');
   $('cTrimWrap').hidden = !(c.kind === 'video' || c.kind === 'audio');
   $('cDur').value = c.duration.toFixed(2);
+  $('cDur').step = frameDuration().toFixed(6);
   $('cIn').value = c.in_time.toFixed(2);
+  $('cIn').step = frameDuration(sourceFrameRate(c)).toFixed(6);
   $('cOut').value = (c.out_time ?? 5).toFixed(2);
+  $('cOut').step = frameDuration(sourceFrameRate(c)).toFixed(6);
 
   $('tx').value = c.text; $('tco').value = c.text_color;
   $('tsz').value = c.text_size; $('tpx').value = c.text_x; $('tpy').value = c.text_y; $('tbg').checked = c.text_box;
@@ -1205,14 +1863,15 @@ function applyInspectorToClip() {
   c.trans_in = $('transIn').value; c.trans_in_dur = Math.max(0.1, +$('transInDur').value || 0.6);
   c.trans_out = $('transOut').value; c.trans_out_dur = Math.max(0.1, +$('transOutDur').value || 0.6);
 
-  c.at = Math.max(0, +$('cAt').value || 0);
+  c.at = snapProjectTime(Math.max(0, +$('cAt').value || 0));
   if (c.kind === 'image' || c.kind === 'text') {
-    c.duration = Math.max(0.1, +$('cDur').value || 1);
+    c.duration = Math.max(frameDuration(), snapProjectTime(+$('cDur').value || 1));
   } else {
     const a = getAsset(c.assetId);
     const mx = a ? a.duration : 600;
-    c.in_time = Math.max(0, Math.min(mx - 0.1, +$('cIn').value || 0));
-    c.out_time = Math.max(c.in_time + 0.1, Math.min(mx, +$('cOut').value || mx));
+    const srcFrame = frameDuration(sourceFrameRate(c));
+    c.in_time = Math.max(0, Math.min(mx - srcFrame, snapSourceTime(c, +$('cIn').value || 0)));
+    c.out_time = Math.max(c.in_time + srcFrame, Math.min(mx, snapSourceTime(c, +$('cOut').value || mx)));
   }
   c.text = $('tx').value; c.text_color = $('tco').value;
   c.text_size = +$('tsz').value; c.text_x = +$('tpx').value; c.text_y = +$('tpy').value; c.text_box = $('tbg').checked;
@@ -1356,7 +2015,10 @@ $('clearTransBtn').onclick = () => {
 
 function toggleCropMode() {
   P.cropMode = !P.cropMode;
+  if (P.cropMode) P.frameResizeMode = false;
   syncInspector();
+  syncRatioPills();
+  syncFrameResizeUI();
   const c = getClip(P.selId);
   if (c) updateLayerGeometry(c);
 }
@@ -1379,11 +2041,20 @@ $('fh').onclick = () => { const c = getClip(P.selId); if (c) { const prev = snap
 $('fv').onclick = () => { const c = getClip(P.selId); if (c) { const prev = snapshot(); c.flip_v = !c.flip_v; pushUndo(prev); updateLayerGeometry(c); } };
 
 $('jumpClipBtn').onclick = () => { const c = getClip(P.selId); if (c) { P.playhead = c.at; updateStageAt(P.playhead, true); } };
-$('atPlayheadBtn').onclick = () => { const c = getClip(P.selId); if (c) { const prev = snapshot(); c.at = Math.round(P.playhead * 20) / 20; pushUndo(prev); renderTimeline(); syncInspector(); updateStageAt(P.playhead, true); } };
+$('atPlayheadBtn').onclick = () => { const c = getClip(P.selId); if (c) { const prev = snapshot(); c.at = snapProjectTime(P.playhead); pushUndo(prev); renderTimeline(); syncInspector(); updateStageAt(P.playhead, true); } };
 
 // Timeline Toolbar
 $('addTrackBtn').onclick = () => addTrack(true);
 $('addTextBtn').onclick = () => addTextClip('lower');
+$('importSrtBtn').onclick = () => $('srtFile').click();
+$('srtFile').addEventListener('change', async e => {
+  const file = e.target.files?.[0];
+  if (file) await importSrt(file);
+  e.target.value = '';
+});
+for (const [id, valId, suffix] of [['captionSize','captionSizeVal','%'], ['captionY','captionYVal','%']]) {
+  $(id).addEventListener('input', () => { $(valId).textContent = `${$(id).value}${suffix}`; });
+}
 $('addTextTlBtn').onclick = () => addTextClip('lower');
 $('tlZoom').oninput = e => { P.pxPerSec = +e.target.value; renderTimeline(); };
 $('snapBtn').onclick = () => {
@@ -1395,21 +2066,25 @@ $('snapBtn').onclick = () => {
 $('splitBtn').onclick = () => {
   const c = getClip(P.selId);
   if (!c) return;
-  const d = clipDur(c);
-  if (P.playhead <= c.at + 0.1 || P.playhead >= c.at + d - 0.1) {
+  const startFrame = secondsToFrames(c.at, P.frameRate);
+  const endFrame = secondsToFrames(c.at + clipDur(c), P.frameRate);
+  const splitFrame = secondsToFrames(P.playhead, P.frameRate);
+  const leftFrames = splitFrame - startFrame;
+  if (leftFrames <= 0 || splitFrame >= endFrame) {
     msg('Move playhead inside the selected clip to split it.');
     return;
   }
   const prev = snapshot();
-  const offset = P.playhead - c.at;
+  const offset = framesToSeconds(leftFrames, P.frameRate);
+  P.playhead = framesToSeconds(splitFrame, P.frameRate);
   const right = makeClip({ ...c, id: newClipId(), at: P.playhead });
   if (c.kind === 'video' || c.kind === 'audio') {
-    const splitSrc = c.in_time + offset * c.speed;
+    const splitSrc = snapSourceTime(c, c.in_time + offset * c.speed);
     c.out_time = splitSrc;
     right.in_time = splitSrc;
   } else {
     c.duration = offset;
-    right.duration = d - offset;
+    right.duration = framesToSeconds(endFrame - splitFrame, P.frameRate);
   }
   P.clips.push(right);
   pushUndo(prev);
@@ -1440,15 +2115,26 @@ $('delBtn').onclick = deleteSelected;
 
 // Aspect ratio pills & Canvas controls
 function syncRatioPills() {
-  const cur = `${+$('width').value || 0}x${+$('height').value || 0}`;
-  document.querySelectorAll('#ratioPills button').forEach(b => b.classList.toggle('active', b.dataset.ratio === cur));
+  const cur = `${Math.round(+$('width').value) || 0}x${Math.round(+$('height').value) || 0}`;
+  const buttons = [...document.querySelectorAll('#ratioPills button')];
+  const presetValues = new Set(buttons.map(b => b.dataset.ratio).filter(r => r !== 'custom'));
+  const customSize = !presetValues.has(cur);
+  buttons.forEach(b => {
+    const custom = b.dataset.ratio === 'custom';
+    b.classList.toggle('active', custom
+      ? (P.frameResizeMode || customSize)
+      : (!P.frameResizeMode && b.dataset.ratio === cur));
+  });
 }
 
 document.querySelectorAll('#ratioPills button').forEach(btn => {
   btn.onclick = () => {
+    if (btn.dataset.ratio === 'custom') { setFrameResizeMode(!P.frameResizeMode); return; }
+    setFrameResizeMode(false);
+    P.frameViewScale = null;
     const [w, h] = btn.dataset.ratio.split('x');
     $('width').value = w; $('height').value = h;
-    $('preset').value = btn.dataset.ratio;
+    syncPresetSelect();
     syncRatioPills();
     renderStageLayers();
     scheduleSave();
@@ -1456,15 +2142,27 @@ document.querySelectorAll('#ratioPills button').forEach(btn => {
 });
 
 $('preset').onchange = e => {
-  const [w, h] = e.target.value.split('x');
+  const value = e.target.value;
+  if (value === 'custom') {
+    if (!canvasVisible()) { syncPresetSelect(); msg('Import media first to resize the frame.'); return; }
+    setFrameResizeMode(true);
+    return;
+  }
+  setFrameResizeMode(false);
+  P.frameViewScale = null;
+  const [w, h] = value.split('x');
   $('width').value = w; $('height').value = h;
+  syncPresetSelect();
   syncRatioPills();
   renderStageLayers();
   scheduleSave();
 };
 ['width', 'height', 'bg'].forEach(id => $(id).addEventListener('input', () => {
-  if (id !== 'bg') $('preset').value = '0x0';
-  syncRatioPills();
+  if (id !== 'bg') {
+    P.frameViewScale = null;
+    syncPresetSelect();
+    syncRatioPills();
+  }
   renderStageLayers();
   scheduleSave();
 }));
@@ -1482,6 +2180,8 @@ $('reset').onclick = () => {
   P.nextTrackId = 3;
   P.playhead = 0;
   P.cropMode = false;
+  P.frameResizeMode = false;
+  P.frameViewScale = null;
   if (first) {
     const c = makeClip({
       assetId: first.id, kind: first.kind, name: first.name, trackId: 1, at: 0,
@@ -1515,12 +2215,14 @@ function defaultTracks() {
 }
 
 function projectState(p) {
+  const legacyRate = Number.isInteger(p?.fps) ? { num: p.fps, den: 1 } : DEFAULT_FRAME_RATE;
   return {
     assets: (p?.assets || []).map(({ thumb, room, ...a }) => a),
     tracks: (p?.tracks || []).map(t => ({ ...t })),
     clips: (p?.clips || []).map(c => ({ ...c })),
     nextTrackId: p?.nextTrackId || 1,
     nextClipId: p?.nextClipId || 1,
+    frameRate: normalizeFrameRate(p?.frameRate || p?.frame_rate || legacyRate),
     canvas: {
       width: (p?.canvas?.width ?? 0) | 0,
       height: (p?.canvas?.height ?? 0) | 0,
@@ -1531,6 +2233,7 @@ function projectState(p) {
 
 function collectProject() {
   return projectState({
+    frameRate: P.frameRate,
     assets: P.assets,
     tracks: P.tracks,
     clips: P.clips,
@@ -1579,6 +2282,7 @@ function mergeProjects(base, local, remote) {
     clips: mergeById(base.clips, local.clips, remote.clips),
     nextTrackId: Math.max(local.nextTrackId || 0, remote.nextTrackId || 0),
     nextClipId: Math.max(local.nextClipId || 0, remote.nextClipId || 0),
+    frameRate: sameJson(local.frameRate, base.frameRate) ? remote.frameRate : local.frameRate,
     canvas: sameJson(local.canvas, base.canvas) ? remote.canvas : local.canvas
   };
 }
@@ -1604,6 +2308,8 @@ function applyProject(proj) {
   resetMediaPool();
   const oldThumbs = new Map(P.assets.filter(a => a.thumb).map(a => [a.id, a.thumb]));
   P.assets = (proj.assets || []).map(a => ({ ...a, thumb: a.thumb || oldThumbs.get(a.id) }));
+  P.frameRate = normalizeFrameRate(proj.frameRate || proj.frame_rate || (Number.isInteger(proj.fps) ? { num: proj.fps, den: 1 } : DEFAULT_FRAME_RATE));
+  $('frameRate').value = `${P.frameRate.num}/${P.frameRate.den}`;
   P.tracks = (proj.tracks && proj.tracks.length) ? proj.tracks.map(t => ({ ...t })) : defaultTracks();
   P.clips = (proj.clips || []).map(c => ({ ...c }));
   P.nextTrackId = Math.max(proj.nextTrackId || 3, ...P.tracks.map(t => +t.id || 0), 3);
@@ -1612,8 +2318,9 @@ function applyProject(proj) {
   $('width').value = cv.width || 0;
   $('height').value = cv.height || 0;
   $('bg').value = cv.bg || '#000000';
-  const presetVal = `${+$('width').value || 0}x${+$('height').value || 0}`;
-  $('preset').value = [...$('preset').options].some(o => o.value === presetVal) ? presetVal : '0x0';
+  syncPresetSelect();
+  P.frameViewScale = null;
+  if (!canvasVisible()) P.frameResizeMode = false;
   P.rev = proj.rev || P.rev || 0;
   if (!P.clips.some(c => c.id === P.selId)) { P.selId = null; P.cropMode = false; }
   P.playhead = Math.max(0, Math.min(P.playhead, totalDur()));
@@ -1928,7 +2635,7 @@ $('export').onclick = async () => {
     width: +$('width').value | 0,
     height: +$('height').value | 0,
     bg: $('bg').value,
-    fps: 30,
+    frameRate: normalizeFrameRate(P.frameRate),
     format: $('fmt').value,
     quality: $('qual').value,
     lossless_trim: $('ll').checked,
@@ -1953,6 +2660,7 @@ $('export').onclick = async () => {
       fx_preset: c.fx_preset, vignette: c.vignette, grain: c.grain, sharpen: c.sharpen, pixelate: c.pixelate,
       motion: c.motion, trans_in: c.trans_in, trans_in_dur: c.trans_in_dur,
       trans_out: c.trans_out, trans_out_dur: c.trans_out_dur,
+      custom_motion: c.custom_motion,
       speed: c.speed, volume: c.volume, mute: c.mute,
       text: c.text, text_size: c.text_size, text_color: c.text_color,
       text_x: c.text_x, text_y: c.text_y, text_box: c.text_box
@@ -2002,6 +2710,242 @@ $('export').onclick = async () => {
     msg('Export failed: ' + e.message);
   }
 };
+
+// Context menu: actions are built from the clicked editor object.
+const contextMenu = $('contextMenu');
+let contextReturnFocus = null;
+function closeContextMenu(restoreFocus = false) {
+  if (contextMenu.hidden) return;
+  contextMenu.hidden = true;
+  contextMenu.classList.remove('mobile-sheet');
+  if (restoreFocus && contextReturnFocus?.isConnected) contextReturnFocus.focus({ preventScroll: true });
+}
+
+function openContextMenu(e, forcedTarget = null) {
+  const target = forcedTarget || e.target;
+  if (target.closest('#contextMenu')) return;
+  if (target.closest('input,textarea,select,[contenteditable="true"]')) return;
+  const clipEl = target.closest('.clip-block, .layer[data-cid]');
+  const clip = clipEl ? getClip(clipEl.dataset.clipId || clipEl.dataset.cid) : null;
+  const assetEl = target.closest('.asset-card');
+  const asset = assetEl ? getAsset(assetEl.dataset.assetId) : null;
+  const trackEl = target.closest('.tl-track-hdr');
+  const track = trackEl ? getTrack(+trackEl.dataset.trackId) : null;
+  const lane = target.closest('.tl-lane');
+  const canvas = target.closest('#canvas');
+  if (!clip && !asset && !track && !lane && !canvas) return;
+  e.preventDefault();
+  contextReturnFocus = document.activeElement;
+
+  if (clip && P.selId !== clip.id) selectClip(clip.id);
+  const items = [];
+  const add = (label, icon, run, cls = '') => items.push({ label, icon, run, cls });
+  const sep = () => items.push(null);
+  if (clip) {
+    const clipEnd = clip.at + clipDur(clip);
+    add('Select clip', '◉', () => selectClip(clip.id));
+    add('Move playhead to start', '↦', () => { P.playhead = clip.at; updateStageAt(P.playhead, true); });
+    add('Duplicate clip', '▣', () => $('dupBtn').click());
+    if (P.playhead > clip.at + 0.05 && P.playhead < clipEnd - 0.05) add('Split at playhead', '✂', () => $('splitBtn').click());
+    if (clip.kind === 'image') add('Edit custom animation', '⌁', () => {
+      setInspectorTab('animation');
+      if (P.motionEditId !== clip.id) $('motionEditBtn').click();
+      else $('motionEditBtn').focus();
+    });
+    if (clip.kind === 'video' || clip.kind === 'audio') add(clip.mute ? 'Unmute clip' : 'Mute clip', clip.mute ? '◖' : '◗', () => {
+      const before = snapshot(); clip.mute = !clip.mute; pushUndo(before); syncInspector(); updateStageAt(P.playhead); renderTimeline();
+    });
+    sep();
+    add('Delete clip', '⌫', () => deleteSelected(), 'danger');
+  } else if (asset) {
+    items.push({ heading: asset.name });
+    add(asset.kind === 'audio' ? 'Add to timeline' : 'Add to base track', '+', () => addAssetClip(asset, 'base'));
+    if (asset.kind !== 'audio') add('Add as overlay', '▧', () => addAssetClip(asset, 'overlay'));
+  } else if (track) {
+    items.push({ heading: track.name });
+    add(track.muted ? 'Unmute track' : 'Mute track', '◖', () => { track.muted = !track.muted; renderTimeline(); updateStageAt(P.playhead); scheduleSave(); });
+    add(track.hidden ? 'Show track' : 'Hide track', track.hidden ? '◉' : '⊘', () => { track.hidden = !track.hidden; renderTimeline(); updateStageAt(P.playhead); scheduleSave(); });
+    add('Add text here', 'T', () => addTextClip('lower', { trackId: track.id, at: P.playhead }));
+    add('Add track', '+', () => addTrack(true));
+    if (P.tracks.length > 1) { sep(); add('Remove track', '⌫', () => removeTrack(track.id), 'danger'); }
+  } else if (lane) {
+    const laneRect = lane.getBoundingClientRect();
+    const at = Math.max(0, Math.round((e.clientX - laneRect.left) / P.pxPerSec * 10) / 10);
+    const trackId = +lane.dataset.trackId;
+    add(`Add text at ${at.toFixed(1)}s`, 'T', () => addTextClip('lower', { trackId, at }));
+    add('Add track', '+', () => addTrack(true));
+  } else if (canvas) {
+    add('Add text overlay', 'T', () => addTextClip('lower'));
+    if (P.selId) add('Select current clip', '◉', () => selectClip(P.selId));
+  }
+
+  contextMenu.replaceChildren();
+  for (const item of items) {
+    if (!item) { const hr = document.createElement('div'); hr.className = 'menu-sep'; contextMenu.appendChild(hr); continue; }
+    if (item.heading) { const heading = document.createElement('div'); heading.className = 'menu-heading'; heading.textContent = item.heading; contextMenu.appendChild(heading); continue; }
+    const button = document.createElement('button');
+    button.type = 'button'; button.role = 'menuitem';
+    if (item.cls) button.classList.add(item.cls);
+    const icon = document.createElement('span'); icon.className = 'menu-icon'; icon.textContent = item.icon;
+    const label = document.createElement('span'); label.textContent = item.label;
+    button.append(icon, label);
+    button.onclick = () => { closeContextMenu(); item.run(); };
+    contextMenu.appendChild(button);
+  }
+  if (!items.length) return;
+  contextMenu.hidden = false;
+  const mobile = matchMedia('(max-width: 520px)').matches;
+  contextMenu.classList.toggle('mobile-sheet', mobile);
+  if (mobile) {
+    contextMenu.style.removeProperty('left'); contextMenu.style.removeProperty('top');
+  } else {
+    const x = Math.max(8, Math.min(e.clientX, innerWidth - Math.min(250, innerWidth - 16) - 8));
+    contextMenu.style.left = `${x}px`; contextMenu.style.top = '8px';
+    const h = contextMenu.getBoundingClientRect().height;
+    contextMenu.style.top = `${Math.max(8, Math.min(e.clientY, innerHeight - h - 8))}px`;
+  }
+  contextMenu.querySelector('button')?.focus({ preventScroll: true });
+}
+
+document.addEventListener('contextmenu', e => openContextMenu(e));
+document.addEventListener('pointerdown', e => { if (!contextMenu.contains(e.target)) closeContextMenu(); });
+document.addEventListener('keydown', e => {
+  if (contextMenu.hidden) {
+    if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+      const clip = getClip(P.selId);
+      const target = clip ? document.querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`) : document.activeElement;
+      if (target) {
+        e.preventDefault();
+        const rect = target.getBoundingClientRect();
+        openContextMenu({ preventDefault() {}, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 }, target);
+      }
+    }
+    return;
+  }
+  const buttons = [...contextMenu.querySelectorAll('button:not(:disabled)')];
+  const i = buttons.indexOf(document.activeElement);
+  if (e.key === 'Escape') { e.preventDefault(); closeContextMenu(true); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault(); buttons[(i + (e.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
+  } else if (e.key === 'Home') { e.preventDefault(); buttons[0]?.focus(); }
+  else if (e.key === 'End') { e.preventDefault(); buttons.at(-1)?.focus(); }
+});
+
+const libraryDialog = $('libraryDialog');
+function libraryEmpty(text) {
+  const el = document.createElement('div'); el.className = 'library-empty'; el.textContent = text; return el;
+}
+function libraryCardBody(title, detail, actions) {
+  const body = document.createElement('div'); body.className = 'library-card-body';
+  const name = document.createElement('div'); name.className = 'library-card-title'; name.textContent = title;
+  const meta = document.createElement('div'); meta.className = 'library-card-meta'; meta.textContent = detail;
+  const buttons = document.createElement('div'); buttons.className = 'library-card-actions';
+  for (const action of actions) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = action.className || 'sm'; b.textContent = action.label; b.onclick = action.run; buttons.appendChild(b);
+  }
+  body.append(name, meta, buttons); return body;
+}
+
+async function refreshLibrary() {
+  $('libraryStatus').textContent = 'Loading library…';
+  $('projectList').replaceChildren(); $('exportList').replaceChildren();
+  try {
+    const res = await fetch('/api/library', { cache: 'no-store' });
+    if (!res.ok) throw new Error('Could not load library');
+    const data = await res.json();
+    $('libraryStatus').textContent = `${data.projects.length} project${data.projects.length === 1 ? '' : 's'} · ${data.exports.length} export${data.exports.length === 1 ? '' : 's'}`;
+    if (!data.projects.length) $('projectList').appendChild(libraryEmpty('No saved projects yet. Import media to start a project.'));
+    for (const project of data.projects) {
+      const card = document.createElement('article'); card.className = 'library-card';
+      if (project.preview) {
+        const img = document.createElement('img'); img.className = 'library-preview'; img.src = project.preview; img.alt = `Preview of ${project.name}`;
+        img.onerror = () => { const empty = document.createElement('div'); empty.className = 'library-preview placeholder'; empty.textContent = 'Preview unavailable'; img.replaceWith(empty); };
+        card.appendChild(img);
+      } else {
+        const empty = document.createElement('div'); empty.className = 'library-preview placeholder'; empty.textContent = 'No visual preview'; card.appendChild(empty);
+      }
+      const date = new Date(project.updated * 1000).toLocaleString();
+      card.appendChild(libraryCardBody(project.name, `${project.clips} clips · ${project.assets} assets · ${date}`, [
+        { label: 'Continue editing', run: () => openLibraryProject(project.id) },
+        { label: 'Delete', className: 'sm delete-project', run: () => deleteLibraryProject(project) }
+      ]));
+      $('projectList').appendChild(card);
+    }
+    if (!data.exports.length) $('exportList').appendChild(libraryEmpty('No completed exports yet.'));
+    for (const output of data.exports) {
+      const card = document.createElement('article'); card.className = 'library-card';
+      const video = document.createElement('video'); video.className = 'export-preview'; video.src = output.url; video.controls = true; video.preload = 'metadata';
+      video.setAttribute('aria-label', `Preview ${output.name}`); card.appendChild(video);
+      const size = output.bytes < 1024 * 1024 ? `${(output.bytes / 1024).toFixed(0)} KB` : `${(output.bytes / (1024 * 1024)).toFixed(1)} MB`;
+      const date = new Date(output.updated * 1000).toLocaleString();
+      card.appendChild(libraryCardBody(output.name, `${size} · ${date}`, [
+        { label: 'Download', run: () => { const a = document.createElement('a'); a.href = output.url; a.download = output.name; a.click(); } },
+        { label: 'Delete', className: 'sm delete-export', run: () => deleteLibraryExport(output) }
+      ]));
+      $('exportList').appendChild(card);
+    }
+  } catch (err) {
+    $('libraryStatus').textContent = err.message;
+    $('projectList').appendChild(libraryEmpty('Library could not be loaded. Check that Cutroom is connected.'));
+  }
+}
+
+async function openLibraryProject(id) {
+  if (P.room && roomReady) {
+    clearTimeout(saveTimer); saveTimer = null;
+    await saveNow();
+    let attempts = 0;
+    while ((saving || saveQueued || saveTimer) && attempts++ < 120) await new Promise(resolve => setTimeout(resolve, 100));
+    if (JSON.stringify(collectProject()) !== lastSyncedJson) {
+      $('libraryStatus').textContent = 'Could not switch projects because the current project has unsaved changes. Check the room connection and try again.';
+      return;
+    }
+  } else if (!P.room && (P.clips.length || P.assets.length) && !window.confirm('Open this saved project? Your current unsaved project will be replaced.')) return;
+  try {
+    $('libraryStatus').textContent = 'Opening project…';
+    const remote = await fetchRoomProject(id);
+    roomSyncStarted = false; roomReady = false; remotePending = null;
+    P.room = id; P.rev = remote.rev || 0; P.selId = null; P.playhead = 0; P.motionEditId = null;
+    setRoomInUrl(id);
+    lastSyncedProject = projectState(remote);
+    lastSyncedJson = JSON.stringify(lastSyncedProject);
+    applyProject(remote); renderAll();
+    roomReady = true; startRoomSync();
+    libraryDialog.close(); msg(`Project ${id} opened`);
+  } catch (err) {
+    $('libraryStatus').textContent = `Could not open project: ${err.message}`;
+  }
+}
+
+async function deleteLibraryProject(project) {
+  if (!window.confirm(`Delete “${project.name}” and its uploaded media? This cannot be undone.`)) return;
+  try {
+    const res = await fetch(`/api/room/${encodeURIComponent(project.id)}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Could not delete project');
+    if (P.room === project.id) {
+      clearTimeout(saveTimer); saveTimer = null;
+      roomSyncStarted = false; roomReady = false; P.room = null; P.rev = 0; P.selId = null; P.motionEditId = null;
+      remotePending = null; lastSyncedProject = null; lastSyncedJson = null;
+      setRoomInUrl(null);
+      applyProject({ assets: [], tracks: defaultTracks(), clips: [], canvas: {} }); renderAll();
+    }
+    await refreshLibrary();
+  } catch (err) { $('libraryStatus').textContent = err.message; }
+}
+
+async function deleteLibraryExport(output) {
+  if (!window.confirm(`Delete exported video “${output.name}”? This cannot be undone.`)) return;
+  try {
+    const res = await fetch(`/api/library/exports/${encodeURIComponent(output.id)}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Could not delete export');
+    await refreshLibrary();
+  } catch (err) { $('libraryStatus').textContent = err.message; }
+}
+
+$('libraryBtn').onclick = () => { libraryDialog.showModal(); refreshLibrary(); };
+$('libraryRefresh').onclick = refreshLibrary;
+$('libraryClose').onclick = () => libraryDialog.close();
+libraryDialog.addEventListener('click', e => { if (e.target === libraryDialog) libraryDialog.close(); });
 
 renderTimeline();
 initRoom();

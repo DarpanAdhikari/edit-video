@@ -32,7 +32,7 @@ Keep Cutroom running, then in another terminal run `./share.sh` (uses [cloudflar
 The quick-tunnel URL changes every time you restart the tunnel, so send the latest link. For a permanent URL, deploy on a small server/VPS and start with `CUTROOM_HOST=0.0.0.0 ./run.sh`, behind HTTPS (e.g. Caddy or nginx).
 
 ## Features
-Trim, crop, zoom, resize to presets or custom sizes, rotate, flip, speed (0.25x to 4x), volume, remove audio, brightness/contrast/saturation/hue/blur, fade in/out, text overlay, MP4 or WebM output, and an instant lossless trim (no re-encoding) when trimming is the only change.
+Trim, crop, zoom, resize to presets or custom sizes, drag the preview frame to set a custom output size and aspect, rotate, flip, speed (0.25x to 4x), volume, remove audio, brightness/contrast/saturation/hue/blur, fade in/out, text overlay, MP4 or WebM output, and an instant lossless trim (no re-encoding) when trimming is the only change.
 
 ## Make it faster with your graphics card
 Set an environment variable before running:
