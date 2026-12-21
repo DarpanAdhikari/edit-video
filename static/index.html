@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <title>Cutroom Studio (local)</title>
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="stylesheet" href="/style.css?v=9">
+  <link rel="stylesheet" href="/style.css?v=10">
 </head>
 <body>
 <div class="app">
@@ -124,30 +124,70 @@
         </div>
       </div>
 
-      <div class="drawer-pane" data-pane="captions" hidden>
-        <div class="drawer-head"><strong>Captions</strong></div>
-        <div class="grp">
-          <p class="dim">Import an SRT subtitle file. Each subtitle becomes a timed, editable caption on the timeline.</p>
-          <button type="button" class="pri" id="importSrtBtn">Import .srt file</button>
-          <label>Caption style
-            <select id="captionStyle">
-              <option value="classic">Classic subtitle</option><option value="clean">Clean minimal</option>
-              <option value="bold">Creator bold</option><option value="compact">Compact pill</option>
-              <option value="top">Top headline</option><option value="karaoke">Karaoke highlight</option>
-            </select>
-          </label>
-          <label>Font size <b id="captionSizeVal">4.5%</b><input type="range" id="captionSize" min="2" max="10" step="0.1" value="4.5"></label>
-          <label>Text color <input type="color" id="captionColor" value="#ffffff"></label>
-          <label>Position <b id="captionYVal">87%</b><input type="range" id="captionY" min="5" max="95" step="1" value="87"></label>
-          <label class="chk"><input type="checkbox" id="captionBox" checked> Dark text background</label>
-          <label>Animation
-            <select id="captionAnimation">
-              <option value="none">None</option><option value="fade">Fade in/out</option>
-              <option value="zoomin">Pop in</option><option value="slideup">Slide up</option>
-              <option value="wipedown">Wipe down</option>
-            </select>
-          </label>
-          <p class="dim">Style and animation apply to captions imported next. Adjust individual lines in the timeline inspector.</p>
+      <div class="drawer-pane caption-drawer" data-pane="captions" hidden>
+        <div class="drawer-head">
+          <strong>Captions</strong>
+          <span class="caption-count" id="captionCount">0</span>
+        </div>
+        <div class="grp caption-form">
+          <div class="caption-import-card">
+            <p class="dim">Import an SRT subtitle file. Each cue becomes a timed, editable caption clip on the timeline.</p>
+            <button type="button" class="pri" id="importSrtBtn">Import .srt file</button>
+          </div>
+
+          <div class="caption-preview" aria-hidden="true">
+            <div class="caption-preview-box" id="captionPreviewBox">
+              <div class="cap-shape shape-rounded" id="captionPreviewShape"></div>
+              <span class="caption-preview-text" id="captionPreviewText">Caption preview</span>
+            </div>
+          </div>
+
+          <div class="caption-section">
+            <div class="caption-section-head">
+              <span>Overall format</span>
+              <span class="caption-badge">Applies to all</span>
+            </div>
+            <label>Preset
+              <select id="captionStyle">
+                <option value="classic">Classic subtitle</option>
+                <option value="clean">Clean minimal</option>
+                <option value="bold">Creator bold</option>
+                <option value="compact">Compact pill</option>
+                <option value="top">Top headline</option>
+                <option value="karaoke">Karaoke highlight</option>
+                <option value="custom">Custom</option>
+              </select>
+            </label>
+            <div class="field-label">Caption box shape</div>
+            <div class="shape-picker" id="captionShapePicker"></div>
+            <div class="two">
+              <label class="color-field"><span>Text colour</span><input type="color" id="captionColor" value="#ffffff"></label>
+              <label class="color-field"><span>Box colour</span><input type="color" id="captionBoxColor" value="#000000"></label>
+            </div>
+            <label>Font size <b id="captionSizeVal">4.5%</b>
+              <input type="range" id="captionSize" min="2" max="12" step="0.1" value="4.5">
+            </label>
+            <div class="two">
+              <label>X position <b id="captionXVal">50%</b><input type="range" id="captionX" min="0" max="100" step="1" value="50"></label>
+              <label>Y position <b id="captionYVal">87%</b><input type="range" id="captionY" min="0" max="100" step="1" value="87"></label>
+            </div>
+            <div class="two">
+              <label>Box width <b id="captionBoxWVal">72%</b><input type="range" id="captionBoxW" min="10" max="100" step="1" value="72"></label>
+              <label>Box height <b id="captionBoxHVal">14%</b><input type="range" id="captionBoxH" min="4" max="60" step="1" value="14"></label>
+            </div>
+            <label>Box opacity <b id="captionBoxOpacityVal">55%</b>
+              <input type="range" id="captionBoxOpacity" min="0" max="100" step="1" value="55">
+            </label>
+            <label>Animation
+              <select id="captionAnimation">
+                <option value="none">None</option><option value="fade">Fade in/out</option>
+                <option value="zoomin">Pop in</option><option value="slideup">Slide up</option>
+                <option value="wipedown">Wipe down</option>
+              </select>
+            </label>
+          </div>
+
+          <p class="dim caption-note" id="captionApplyNote">Changes apply to every caption on the timeline and to captions imported next. Select a caption to fine-tune only that box from the preview or Text inspector.</p>
         </div>
       </div>
 
@@ -469,12 +509,15 @@
 
           <div class="tab-pane" data-tab-pane="text" hidden>
             <div class="grp">
+              <div class="caption-section-head"><span>Caption box</span></div>
+              <div class="shape-picker compact" id="inspShapePicker"></div>
               <label>Text<textarea id="tx" rows="3"></textarea></label>
-              <label>Colour<input type="color" id="tco" value="#ffffff"></label>
+              <div class="two">
+                <label class="color-field"><span>Text</span><input type="color" id="tco" value="#ffffff"></label>
+                <label class="color-field"><span>Box</span><input type="color" id="tbco" value="#000000"></label>
+              </div>
               <div id="g-txt" class="grp-inner"></div>
-              <label class="chk">
-                <input type="checkbox" id="tbg" checked> Dark box behind text
-              </label>
+              <p class="dim caption-note">Drag the caption box or centre grip to move it. Drag the edge and corner handles to resize the box.</p>
             </div>
           </div>
 
@@ -555,6 +598,6 @@
 
 <input type="file" id="file" accept="video/*,image/*,audio/*" multiple hidden>
 <input type="file" id="srtFile" accept=".srt,application/x-subrip,text/plain" hidden>
-<script src="/app.js?v=9"></script>
+<script src="/app.js?v=10"></script>
 </body>
 </html>

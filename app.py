@@ -1,7 +1,12 @@
 # Copyright (c) 2026 darpanadhikari.com.np
 # MIT License — see the LICENSE file.
 """Cutroom local server: FastAPI + FFmpeg. Run with run.bat (Windows) or run.sh (Mac/Linux)."""
-import asyncio, json, os, re, secrets, shutil, subprocess, threading, time, uuid
+import asyncio, json, math, os, re, secrets, shutil, struct, subprocess, threading, time, unicodedata, uuid, zlib
+from functools import lru_cache
+try:
+    from PIL import ImageFont
+except Exception:  # Pillow is optional; text wrapping falls back to glyph estimates
+    ImageFont = None
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -61,7 +66,12 @@ class Settings(BaseModel):
     text_color: str = "#ffffff"
     text_x: float = 50
     text_y: float = 88
+    text_w: float = 70
+    text_h: float = 14
     text_box: bool = True
+    text_shape: str = ""
+    text_bg: str = "#000000"
+    text_bg_opacity: float = 55
     format: str = "mp4"
     quality: str = "balanced"
     lossless_trim: bool = True
@@ -115,7 +125,12 @@ class TimelineClip(BaseModel):
     text_color: str = "#ffffff"
     text_x: float = 50.0
     text_y: float = 50.0
+    text_w: float = 70.0
+    text_h: float = 14.0
     text_box: bool = True
+    text_shape: str = ""
+    text_bg: str = "#000000"
+    text_bg_opacity: float = 55.0
 
 
 class FrameRate(BaseModel):
@@ -272,10 +287,26 @@ def esc_path(p: str) -> str:
     return p.replace("\\", "/").replace(":", "\\:")
 
 
-def find_font() -> Optional[str]:
-    for p in ["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-              "/Library/Fonts/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-              "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"]:
+def find_font(text: str = "") -> Optional[str]:
+    candidates: list[str] = []
+    devanagari = sum(1 for ch in (text or "") if 0x0900 <= ord(ch) <= 0x097F)
+    latin = sum(1 for ch in (text or "") if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+    if devanagari and devanagari >= latin:
+        # Windows Nirmala UI covers both Latin and Devanagari; Noto Devanagari on Linux covers Devanagari.
+        candidates += [
+            "C:/Windows/Fonts/NirmalaB.ttf", "C:/Windows/Fonts/Nirmala.ttf",
+            "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Bold.ttf",
+        ]
+    candidates += [
+        "C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/Library/Fonts/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    ]
+    for p in candidates:
         if Path(p).exists():
             return p
     return None
@@ -360,17 +391,465 @@ def clip_spatial_filters(s, src_w: float, src_h: float) -> tuple[list[str], floa
     return vf, max(2.0, px_w), max(2.0, px_h), cropped
 
 
+TEXT_SHAPES = {"none", "rect", "rounded", "pill", "outline", "shadow", "bubble", "banner", "underline"}
+
+
+def _clamp_num(value: object, low: float, high: float, default: float) -> float:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        n = default
+    if not math.isfinite(n):
+        n = default
+    return max(low, min(high, n))
+
+
+def _hex_rgb(value: object, fallback: tuple[int, int, int] = (0, 0, 0)) -> tuple[int, int, int]:
+    raw = str(value or "").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) >= 6:
+        try:
+            return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+        except ValueError:
+            pass
+    return fallback
+
+
+def caption_shape_name(c: object) -> str:
+    shape = str(getattr(c, "text_shape", "") or "")
+    if shape in TEXT_SHAPES:
+        return shape
+    return "rounded" if getattr(c, "text_box", True) else "none"
+
+
+class _ShapeCanvas:
+    def __init__(self, width: int, height: int):
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        self.buf = bytearray(self.width * self.height * 4)
+
+    def span(self, y: int, x0: float, x1: float, rgba: tuple[int, int, int, int]):
+        if y < 0 or y >= self.height:
+            return
+        start_x = max(0, int(math.ceil(x0)))
+        end_x = min(self.width, int(math.floor(x1)))
+        if end_x <= start_x:
+            return
+        color = bytes(max(0, min(255, int(v))) for v in rgba)
+        offset = (y * self.width + start_x) * 4
+        self.buf[offset:offset + (end_x - start_x) * 4] = color * (end_x - start_x)
+
+    def rounded_rect(self, x: float, y: float, w: float, h: float, radius: float,
+                     rgba: tuple[int, int, int, int]):
+        if w <= 0 or h <= 0:
+            return
+        radius = max(0.0, min(float(radius), w / 2, h / 2))
+        for row in range(int(math.floor(y)), int(math.ceil(y + h))):
+            yy = row + 0.5 - y
+            if yy < 0 or yy > h:
+                continue
+            if radius > 0 and yy < radius:
+                dy = radius - yy
+                inset = radius - math.sqrt(max(0.0, radius * radius - dy * dy))
+            elif radius > 0 and yy > h - radius:
+                dy = yy - (h - radius)
+                inset = radius - math.sqrt(max(0.0, radius * radius - dy * dy))
+            else:
+                inset = 0.0
+            self.span(row, x + inset, x + w - inset, rgba)
+
+    def triangle_down(self, cx: float, base_y: float, half_base: float, tip_x: float, tip_y: float,
+                      rgba: tuple[int, int, int, int]):
+        tail_h = max(1e-6, tip_y - base_y)
+        for row in range(int(math.floor(base_y)), int(math.ceil(tip_y))):
+            yy = row + 0.5 - base_y
+            if yy < 0 or yy > tail_h:
+                continue
+            t = yy / tail_h
+            center = cx + (tip_x - cx) * t
+            half = half_base * (1 - t)
+            self.span(row, center - half, center + half, rgba)
+
+    def banner(self, x: float, y: float, w: float, h: float, inset_frac: float,
+               rgba: tuple[int, int, int, int]):
+        for row in range(int(math.floor(y)), int(math.ceil(y + h))):
+            yy = (row + 0.5 - y) / max(1e-6, h)
+            if yy < 0 or yy > 1:
+                continue
+            inset = inset_frac * w * (1 - abs(2 * yy - 1))
+            self.span(row, x + inset, x + w - inset, rgba)
+
+
+def _write_rgba_png(path: Path, width: int, height: int, pixels: bytearray):
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)
+        raw.extend(pixels[y * stride:(y + 1) * stride])
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+           + chunk(b"IEND", b""))
+    path.write_bytes(png)
+
+
+def write_caption_shape(path: Path, W: int, H: int, c: object) -> Optional[tuple[int, int]]:
+    """Render a caption background shape to a transparent PNG and return its overlay position."""
+    shape = caption_shape_name(c)
+    if shape == "none":
+        return None
+    fs = max(8, int(H * _clamp_num(getattr(c, "text_size", 6), 1, 50, 6) / 100))
+    bw = max(4, int(round(W * _clamp_num(getattr(c, "text_w", 70), 5, 100, 70) / 100)))
+    bh = max(4, int(round(H * _clamp_num(getattr(c, "text_h", 14), 4, 100, 14) / 100)))
+    cx = W * _clamp_num(getattr(c, "text_x", 50), -50, 150, 50) / 100
+    cy = H * _clamp_num(getattr(c, "text_y", 50), -50, 150, 50) / 100
+    x0 = int(round(cx - bw / 2))
+    y0 = int(round(cy - bh / 2))
+    r, g, b = _hex_rgb(getattr(c, "text_bg", "#000000"))
+    opacity = _clamp_num(getattr(c, "text_bg_opacity", 55), 0, 100, 55) / 100
+    alpha = int(round(opacity * 255))
+    if alpha <= 0:
+        return None
+
+    if shape == "shadow":
+        margin = int(round(fs * 0.6))
+    elif shape == "bubble":
+        margin = max(2, int(round(fs * 0.08)))
+    else:
+        margin = max(2, int(round(fs * 0.05)))
+    tail_h = int(round(fs * 0.42)) if shape == "bubble" else 0
+    png_w = max(1, bw + margin * 2)
+    png_h = max(1, bh + margin * 2 + tail_h)
+    canvas = _ShapeCanvas(png_w, png_h)
+    bx, by = margin, margin
+
+    if shape == "rect":
+        canvas.rounded_rect(bx, by, bw, bh, 0, (r, g, b, alpha))
+    elif shape == "rounded":
+        radius = min(bh * 0.28, fs * 0.45, bw / 2, bh / 2)
+        canvas.rounded_rect(bx, by, bw, bh, radius, (r, g, b, alpha))
+    elif shape == "pill":
+        canvas.rounded_rect(bx, by, bw, bh, bh / 2, (r, g, b, alpha))
+    elif shape == "outline":
+        radius = min(bh * 0.24, fs * 0.38, bw / 2, bh / 2)
+        border = max(2, int(round(fs * 0.07)))
+        canvas.rounded_rect(bx, by, bw, bh, radius, (r, g, b, alpha))
+        inner_w, inner_h = bw - border * 2, bh - border * 2
+        if inner_w > 0 and inner_h > 0:
+            canvas.rounded_rect(bx + border, by + border, inner_w, inner_h, max(0.0, radius - border), (0, 0, 0, 0))
+    elif shape == "shadow":
+        radius = min(bh * 0.28, fs * 0.45, bw / 2, bh / 2)
+        strength = min(1.0, opacity * 0.9 + 0.12)
+        layers = [(fs * 0.22, 0.10, fs * 0.16), (fs * 0.12, 0.16, fs * 0.11), (0, 0.22, fs * 0.06)]
+        for spread, mult, dy in layers:
+            canvas.rounded_rect(
+                bx - spread, by - spread + dy, bw + spread * 2, bh + spread * 2,
+                radius + spread, (0, 0, 0, int(round(255 * strength * mult)))
+            )
+        canvas.rounded_rect(bx, by, bw, bh, radius, (r, g, b, int(round(alpha * 0.35))))
+    elif shape == "bubble":
+        radius = min(bh * 0.32, fs * 0.5, bw / 2, bh / 2)
+        base_cx = bx + max(fs * 0.5, bw * 0.16)
+        base_half = max(4.0, fs * 0.32)
+        canvas.triangle_down(base_cx, by + bh - 1, base_half, base_cx, by + bh + tail_h, (r, g, b, alpha))
+        canvas.rounded_rect(bx, by, bw, bh, radius, (r, g, b, alpha))
+    elif shape == "banner":
+        canvas.banner(bx, by, bw, bh, 0.07, (r, g, b, alpha))
+    elif shape == "underline":
+        bar_h = max(3, int(round(fs * 0.14)))
+        canvas.rounded_rect(bx, by + bh - bar_h, bw, bar_h, bar_h / 2, (r, g, b, alpha))
+
+    _write_rgba_png(path, png_w, png_h, canvas.buf)
+    return x0 - margin, y0 - margin
+
+
+def _char_width_units(ch: str) -> float:
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0.0
+    if ch == " ":
+        return 0.30
+    code = ord(ch)
+    if 0x0900 <= code <= 0x0DFF:
+        return 0.58
+    if ch.isupper():
+        return 0.64
+    if ch in "ilI.,;:'!|":
+        return 0.28
+    return 0.52
+
+
+def _text_width_units(text: str) -> float:
+    return sum(_char_width_units(ch) for ch in text)
+
+
+def _text_clusters(word: str) -> list[str]:
+    """Split a word into rough grapheme clusters so wrapping never tears a Devanagari conjunct apart."""
+    clusters: list[str] = []
+    for ch in word:
+        if clusters:
+            prev = clusters[-1][-1]
+            cat = unicodedata.category(ch)
+            if cat.startswith("M") or cat == "Cf" or prev == "\u094d" or prev in ("\u200c", "\u200d"):
+                clusters[-1] += ch
+                continue
+        clusters.append(ch)
+    return clusters
+
+
+@lru_cache(maxsize=64)
+def _caption_font(font_path: str, font_size: int):
+    if ImageFont is None or not font_path:
+        return None
+    try:
+        try:
+            return ImageFont.truetype(font_path, font_size, layout_engine=ImageFont.Layout.RAQM)
+        except Exception:
+            return ImageFont.truetype(font_path, font_size)
+    except Exception:
+        return None
+
+
+def measure_text_px(text: str, font_size: int, font_path: Optional[str] = None) -> float:
+    font = _caption_font(font_path or find_font(text) or "", max(1, int(font_size)))
+    if font is not None:
+        try:
+            return float(font.getlength(text))
+        except Exception:
+            pass
+    # Conservative fallback when Pillow/font files are unavailable
+    return _text_width_units(text) * max(1, font_size) * 1.12
+
+
+def wrap_caption_text(text: str, max_width: float, font_size: int) -> str:
+    """Wrap caption text to the available box width using real font metrics when available."""
+    if not text or max_width <= 0:
+        return text
+    limit = max(1.0, float(max_width))
+    font_path = find_font(text)
+    fits = lambda s: measure_text_px(s, font_size, font_path) <= limit
+    out: list[str] = []
+    for para in str(text).splitlines() or [""]:
+        if not para:
+            out.append("")
+            continue
+        tokens: list[tuple[str, bool]] = []
+        for wi, word in enumerate(para.split(" ")):
+            if not word:
+                tokens.append(("", wi > 0))
+                continue
+            if fits(word):
+                tokens.append((word, wi > 0))
+                continue
+            chunks: list[str] = []
+            current = ""
+            for ch in _text_clusters(word):
+                if current and not fits(current + ch):
+                    chunks.append(current)
+                    current = ch
+                else:
+                    current += ch
+            if current:
+                chunks.append(current)
+            for ci, chunk in enumerate(chunks):
+                tokens.append((chunk, wi > 0 and ci == 0))
+        line = ""
+        for chunk, space_before in tokens:
+            sep = " " if (space_before and line) else ""
+            trial = line + sep + chunk
+            if line and not fits(trial):
+                out.append(line)
+                line = chunk
+            else:
+                line = trial
+        out.append(line)
+    return "\n".join(out)
+
+
+def fit_caption_text(text: str, max_width: float, max_height: float, font_size: int) -> tuple[str, int]:
+    """Wrap text and shrink font until the lines fit vertically inside the caption box."""
+    fs = max(8, int(font_size))
+    wrapped = wrap_caption_text(text.strip(), max_width, fs)
+    for _ in range(24):
+        wrapped = wrap_caption_text(text.strip(), max_width, fs)
+        lines = max(1, wrapped.count("\n") + 1)
+        if max_height <= 0 or lines * fs * 1.28 <= max_height or fs <= 8:
+            return wrapped, fs
+        fs = max(8, int(fs * 0.92))
+    return wrapped, fs
+
+
+_FFMPEG_FILTER_CACHE: dict[str, bool] = {}
+
+
+def ffmpeg_has_filter(name: str) -> bool:
+    if name not in _FFMPEG_FILTER_CACHE:
+        try:
+            out = subprocess.run([FFMPEG, "-hide_banner", "-filters"], capture_output=True,
+                                 text=True, timeout=10).stdout
+            _FFMPEG_FILTER_CACHE[name] = bool(re.search(rf"^\s*\S+\s+{re.escape(name)}\s", out, re.M))
+        except Exception:
+            _FFMPEG_FILTER_CACHE[name] = False
+    return _FFMPEG_FILTER_CACHE[name]
+
+
+@lru_cache(maxsize=64)
+def font_line_ratio(font_path: Optional[str]) -> float:
+    """Estimate libass's nominal font-size vs em-size ratio from the font's hhea metrics."""
+    if not font_path:
+        return 1.25
+    try:
+        data = Path(font_path).read_bytes()
+        if data[:4] != b"ttcf":
+            num_tables = struct.unpack(">H", data[4:6])[0]
+            tables = {}
+            for i in range(num_tables):
+                tag, _chk, off, length = struct.unpack(">4sIII", data[12 + i * 16:12 + i * 16 + 16])
+                tables[tag.decode("latin1")] = (off, length)
+            head_off = tables["head"][0]
+            units_per_em = struct.unpack(">H", data[head_off + 18:head_off + 20])[0]
+            hhea_off = tables["hhea"][0]
+            ascender, descender = struct.unpack(">hh", data[hhea_off + 4:hhea_off + 8])
+            ratio = (ascender - descender) / units_per_em if units_per_em else 0
+            if 0.5 < ratio < 3.0:
+                return ratio
+    except Exception:
+        pass
+    if ImageFont is not None:
+        try:
+            font = ImageFont.truetype(font_path, 100)
+            ascent, descent = font.getmetrics()
+            ratio = (ascent + descent) / 100.0
+            if 0.5 < ratio < 3.0:
+                return ratio
+        except Exception:
+            pass
+    return 1.25
+
+
+def ass_font_family(font_path: Optional[str]) -> str:
+    if not font_path:
+        return "Arial"
+    name = Path(font_path).name.lower()
+    if "notosansdevanagari" in name:
+        return "Noto Sans Devanagari"
+    if "notoserifdevanagari" in name:
+        return "Noto Serif Devanagari"
+    if "nirmala" in name:
+        return "Nirmala UI"
+    if "devanagarisangam" in name.replace(" ", ""):
+        return "Devanagari Sangam MN"
+    if "dejavusans" in name:
+        return "DejaVu Sans"
+    if "notosans" in name:
+        return "Noto Sans"
+    if "arial" in name:
+        return "Arial"
+    return Path(font_path).stem.replace("-", " ")
+
+
+def ass_time(seconds: float) -> str:
+    cs = max(0, int(round(seconds * 100)))
+    hours, rem = divmod(cs, 360000)
+    minutes, rem = divmod(rem, 6000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def ass_escape_text(text: str) -> str:
+    safe = text.replace("{", "\\{").replace("}", "\\}")
+    safe = safe.replace("\r\n", "\n").replace("\r", "\n")
+    return safe.replace("\n", "\\N")
+
+
+def ass_color_override(hex_color: str) -> str:
+    r, g, b = _hex_rgb(hex_color, (255, 255, 255))
+    return f"&H{b:02X}{g:02X}{r:02X}&"
+
+
+def caption_ass_event(text: str, start: float, end: float, x: float, y: float,
+                      font_size: float, color: str, fade_in: float = 0.0, fade_out: float = 0.0,
+                      shadow: Optional[int] = None, font_path: Optional[str] = None) -> dict:
+    """Build one libass event. libass scales Fontsize by the font's line height, so adjust it back to px."""
+    font = font_path if font_path is not None else find_font(text)
+    ratio = font_line_ratio(font) if font else 1.25
+    return {
+        "start": max(0.0, start),
+        "end": max(start + 0.01, end),
+        "x": x,
+        "y": y,
+        "font": ass_font_family(font),
+        "font_size": max(8.0, font_size * ratio),
+        "color": ass_color_override(color),
+        "shadow": max(1, round(font_size / 24)) if shadow is None else shadow,
+        "text": ass_escape_text(text),
+        "fade_in": max(0.0, fade_in),
+        "fade_out": max(0.0, fade_out),
+    }
+
+
+def write_caption_ass(path: Path, W: int, H: int, events: list[dict]) -> None:
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {W}",
+        f"PlayResY: {H}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Caption,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H66000000,-1,0,0,0,100,100,0,0,1,0,1,5,0,0,0,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for ev in events:
+        tags = [
+            "\\an5",
+            f"\\pos({ev['x']:.1f},{ev['y']:.1f})",
+            f"\\fn{ev['font']}",
+            f"\\fs{ev['font_size']:.2f}",
+            "\\b1",
+            f"\\c{ev['color']}",
+            f"\\shad{ev['shadow']}",
+        ]
+        fade_in = max(0, int(round(ev.get("fade_in", 0) * 1000)))
+        fade_out = max(0, int(round(ev.get("fade_out", 0) * 1000)))
+        if fade_in or fade_out:
+            tags.append(f"\\fad({fade_in},{fade_out})")
+        lines.append(
+            f"Dialogue: 0,{ass_time(ev['start'])},{ass_time(ev['end'])},Caption,,0,0,0,,"
+            + "{" + "".join(tags) + "}" + ev["text"]
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def drawtext_filter(text: str, text_file: Path, W: int, H: int, size_pct: float, color: str,
                     x_pct: float, y_pct: float, box: bool, enable: Optional[str] = None,
-                    alpha_expr: Optional[str] = None) -> str:
+                    alpha_expr: Optional[str] = None, max_width: Optional[float] = None,
+                    shadow: bool = False, font_size: Optional[int] = None) -> str:
     """Write text file and build a safe FFmpeg drawtext filter string."""
-    text_file.write_text(text.strip(), encoding="utf-8")
-    fs = max(8, int(H * size_pct / 100))
+    fs = max(8, int(font_size)) if font_size is not None else max(8, int(H * size_pct / 100))
+    rendered = text.strip()
+    if max_width and max_width > 1:
+        rendered = wrap_caption_text(rendered, max_width, fs)
+    text_file.write_text(rendered, encoding="utf-8")
     dt = (f"drawtext=textfile={text_file.name}:fontcolor=0x{color.lstrip('#')[:6]}:fontsize={fs}"
           f":x={W * x_pct / 100:.1f}-text_w/2:y={H * y_pct / 100:.1f}-text_h/2")
+    if max_width and max_width > 1:
+        dt += f":text_align=center:line_spacing={max(2, int(round(fs * 0.08)))}"
+    if shadow:
+        dt += f":shadowcolor=black@0.45:shadowx={max(1, fs // 24)}:shadowy={max(1, fs // 24)}"
     if box:
         dt += f":box=1:boxcolor=black@0.55:boxborderw={max(4, fs // 4)}"
-    font = find_font()
+    font = find_font(rendered)
     if font:
         dt += f":fontfile='{esc_path(font)}'"
     if alpha_expr:
@@ -454,10 +933,44 @@ def build_cmd(s: Settings, meta: dict, src: Path, dst: Path, jobdir: Path):
     f = max(0.0, min(s.fade, out_dur / 2))
     if f > 0:
         vf.append(f"fade=t=in:st=0:d={f:.2f},fade=t=out:st={out_dur - f:.2f}:d={f:.2f}")
-    if s.text.strip():
-        vf.append(drawtext_filter(s.text, jobdir / "text.txt", W, H, s.text_size, s.text_color, s.text_x, s.text_y, s.text_box))
-
     cmd = head + ["-vf", ",".join(vf)]
+    if s.text.strip():
+        shape_name = caption_shape_name(s)
+        box_w = max(1.0, W * _clamp_num(s.text_w, 5, 100, 70) / 100)
+        box_h = max(1.0, H * _clamp_num(s.text_h, 4, 100, 14) / 100)
+        base_fs = max(8, int(H * _clamp_num(s.text_size, 1, 50, 6) / 100))
+        text_pad_x = max(8.0, base_fs * 0.75) if shape_name != "banner" else max(10.0, box_w * 0.085)
+        max_text_w = max(8.0, box_w - text_pad_x * 2)
+        wrapped, fit_fs = fit_caption_text(s.text, max_text_w, box_h * 0.94, base_fs)
+        shape_pos = write_caption_shape(jobdir / "shape.png", W, H, s) if shape_name != "none" else None
+        use_ass_text = ffmpeg_has_filter("ass")
+        if shape_pos or use_ass_text:
+            fc = [f"[0:v]{','.join(vf)}" + (",format=rgba" if shape_pos else "") + "[vbase]"]
+            cur = "vbase"
+            extra_inputs: list[str] = []
+            if shape_pos:
+                extra_inputs += ["-loop", "1", "-framerate", "25", "-t", f"{out_dur:.3f}",
+                                 "-i", str(jobdir / "shape.png")]
+                fc.append("[1:v]format=rgba,setpts=PTS-STARTPTS[shape]")
+                fc.append(f"[{cur}][shape]overlay=x={shape_pos[0]}:y={shape_pos[1]}:eof_action=pass[vshape]")
+                cur = "vshape"
+            if use_ass_text:
+                ev = caption_ass_event(wrapped, 0, out_dur, W * s.text_x / 100, H * s.text_y / 100,
+                                       fit_fs, s.text_color)
+                write_caption_ass(jobdir / "captions.ass", W, H, [ev])
+                fc.append(f"[{cur}]ass=captions.ass[vtext]")
+                cur = "vtext"
+            else:
+                dt = drawtext_filter(s.text, jobdir / "text.txt", W, H, s.text_size, s.text_color,
+                                     s.text_x, s.text_y, False, max_width=max_text_w, shadow=True, font_size=fit_fs)
+                fc.append(f"[{cur}]{dt}[vtext]")
+                cur = "vtext"
+            fc.append(f"[{cur}]format=yuv420p[vout]")
+            cmd = head + extra_inputs + ["-filter_complex", ";".join(fc), "-map", "[vout]"]
+        else:
+            vf.append(drawtext_filter(s.text, jobdir / "text.txt", W, H, s.text_size, s.text_color,
+                                      s.text_x, s.text_y, s.text_box))
+            cmd = head + ["-vf", ",".join(vf)]
     use_audio = meta["has_audio"] and not s.mute
     if use_audio:
         af = []
@@ -588,6 +1101,8 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
     v_cur = "v0"
     v_step = 0
     a_labels = []
+    ass_events: list[dict] = []
+    use_ass_text = ffmpeg_has_filter("ass")
 
     for r in resolved:
         c: TimelineClip = r["clip"]
@@ -605,6 +1120,50 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
                 d_out = min(c.fade, dur * 0.48)
 
         if r["vis"] and c.kind == "text":
+            shape_name = caption_shape_name(c)
+            box_w = max(1.0, W * _clamp_num(c.text_w, 5, 100, 70) / 100)
+            box_h = max(1.0, H * _clamp_num(c.text_h, 4, 100, 14) / 100)
+            base_fs = max(8, int(H * _clamp_num(c.text_size, 1, 50, 6) / 100))
+            text_pad_x = max(8.0, base_fs * 0.75) if shape_name != "banner" else max(10.0, box_w * 0.085)
+            max_text_w = max(8.0, box_w - text_pad_x * 2)
+            wrapped, fit_fs = fit_caption_text(c.text, max_text_w, box_h * 0.94, base_fs)
+
+            # Background shape is rendered as a transparent PNG and overlaid under the text
+            shape_pos = write_caption_shape(jobdir / f"shape_{r['idx']}.png", W, H, c) if shape_name != "none" else None
+            if shape_pos:
+                cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{dur:.3f}", "-i", str(jobdir / f"shape_{r['idx']}.png")]
+                shape_in = next_in
+                next_in += 1
+                sf = ["format=rgba", f"settb={frame_time_base}"]
+                if d_in > 0.04:
+                    sf.append(f"fade=t=in:st=0:d={d_in:.3f}:alpha=1")
+                if d_out > 0.04:
+                    sf.append(f"fade=t=out:st={max(0.0, dur - d_out):.3f}:d={d_out:.3f}:alpha=1")
+                sf.append("setpts=PTS-STARTPTS")
+                shape_lbl = f"shape{r['idx']}"
+                fc.append(f"[{shape_in}:v]{','.join(sf)}[{shape_lbl}]")
+                if at > 0:
+                    shifted_shape = f"{shape_lbl}_at"
+                    fc.append(f"[{shape_lbl}]setpts=PTS+{at:.3f}/TB[{shifted_shape}]")
+                    shape_lbl = shifted_shape
+                v_step += 1
+                v_next = f"v{v_step}"
+                fc.append(
+                    f"[{v_cur}][{shape_lbl}]overlay=x={shape_pos[0]}:y={shape_pos[1]}:"
+                    f"enable='between(t,{at:.3f},{end_t:.3f})':eof_action=pass[{v_next}]"
+                )
+                v_cur = v_next
+
+            if use_ass_text:
+                # libass (HarfBuzz) shapes Devanagari/Indic conjuncts correctly; drawtext does not.
+                ass_events.append(caption_ass_event(
+                    wrapped, at, end_t, W * c.text_x / 100, H * c.text_y / 100,
+                    fit_fs, c.text_color,
+                    fade_in=d_in if d_in > 0.04 else 0.0,
+                    fade_out=d_out if d_out > 0.04 else 0.0,
+                ))
+                continue
+
             v_step += 1
             v_next = f"v{v_step}"
             alpha_expr = None
@@ -613,8 +1172,8 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
                 out_part = f"if(gt(t-{at:.3f},{dur - d_out:.3f}),({end_t:.3f}-t)/{d_out:.3f},1)" if d_out > 0 else "1"
                 alpha_expr = (in_part + out_part + (")" if d_in > 0 else ""))
             dt = drawtext_filter(c.text, jobdir / f"text_{r['idx']}.txt", W, H, c.text_size, c.text_color,
-                                 c.text_x, c.text_y, c.text_box, enable=f"between(t,{at:.3f},{end_t:.3f})",
-                                 alpha_expr=alpha_expr)
+                                 c.text_x, c.text_y, False, enable=f"between(t,{at:.3f},{end_t:.3f})",
+                                 alpha_expr=alpha_expr, max_width=max_text_w, shadow=True, font_size=fit_fs)
             fc.append(f"[{v_cur}]{dt}[{v_next}]")
             v_cur = v_next
             continue
@@ -734,6 +1293,12 @@ def build_timeline_cmd(p: TimelineProject, dst: Path, jobdir: Path):
             fc.append(f"[{in_i}:a]{','.join(af)}[{a_lbl}]")
             a_labels.append(f"[{a_lbl}]")
 
+    if ass_events:
+        write_caption_ass(jobdir / "captions.ass", W, H, ass_events)
+        v_step += 1
+        v_next = f"v{v_step}"
+        fc.append(f"[{v_cur}]ass=captions.ass[{v_next}]")
+        v_cur = v_next
     fc.append(f"[{v_cur}]format=yuv420p[vout]")
     maps = ["-map", "[vout]"]
     if len(a_labels) == 1:

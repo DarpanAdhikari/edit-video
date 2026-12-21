@@ -58,9 +58,103 @@ const SL = {
   txt: [
     ['tsz', 'Size', 2, 20, 6, '%', 0.5],
     ['tpx', 'Horizontal', 0, 100, 50, '%', 0.5],
-    ['tpy', 'Vertical', 0, 100, 85, '%', 0.5]
+    ['tpy', 'Vertical', 0, 100, 85, '%', 0.5],
+    ['twd', 'Box width', 10, 100, 70, '%', 0.5],
+    ['tht', 'Box height', 4, 60, 14, '%', 0.5],
+    ['tbo', 'Box opacity', 0, 100, 55, '%', 1]
   ]
 };
+
+const TEXT_SHAPES = ['none', 'rect', 'rounded', 'pill', 'outline', 'shadow', 'bubble', 'banner', 'underline'];
+const TEXT_SHAPE_LABELS = {
+  none: 'None', rect: 'Rectangle', rounded: 'Rounded', pill: 'Pill', outline: 'Outline',
+  shadow: 'Shadow', bubble: 'Speech', banner: 'Banner', underline: 'Underline'
+};
+const SHAPE_ICONS = {
+  none: '<svg viewBox="0 0 44 24" fill="none"><rect x="4" y="4" width="36" height="16" rx="4" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2.6 2.4" opacity=".5"/><path d="M13 10h18M16 15h12" stroke="var(--ink)" stroke-width="2" stroke-linecap="round" opacity=".85"/></svg>',
+  rect: '<svg viewBox="0 0 44 24"><rect x="4" y="4" width="36" height="16" fill="currentColor" opacity=".42"/><path d="M13 10h18M16 15h12" stroke="var(--ink)" stroke-width="2" stroke-linecap="round" opacity=".85"/></svg>',
+  rounded: '<svg viewBox="0 0 44 24"><rect x="4" y="4" width="36" height="16" rx="5" fill="currentColor" opacity=".42"/><path d="M13 10h18M16 15h12" stroke="var(--ink)" stroke-width="2" stroke-linecap="round" opacity=".85"/></svg>',
+  pill: '<svg viewBox="0 0 44 24"><rect x="3" y="5" width="38" height="14" rx="7" fill="currentColor" opacity=".42"/><path d="M14 12h16" stroke="var(--ink)" stroke-width="2" stroke-linecap="round" opacity=".85"/></svg>',
+  outline: '<svg viewBox="0 0 44 24"><rect x="4" y="4" width="36" height="16" rx="5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M13 10h18M16 15h12" stroke="var(--ink)" stroke-width="2" stroke-linecap="round" opacity=".85"/></svg>',
+  shadow: '<svg viewBox="0 0 44 24"><rect x="8" y="9" width="32" height="11" rx="5" fill="rgba(0,0,0,.55)"/><rect x="5" y="4" width="32" height="13" rx="5" fill="currentColor" opacity=".55"/><path d="M14 9h15M17 13h9" stroke="var(--ink)" stroke-width="1.8" stroke-linecap="round" opacity=".85"/></svg>',
+  bubble: '<svg viewBox="0 0 44 24"><path d="M9 3h26a4 4 0 014 4v7a4 4 0 01-4 4h-8l-6 4v-4h-9a4 4 0 01-4-4V7a4 4 0 014-4z" fill="currentColor" opacity=".42"/><path d="M14 9h16M17 13h10" stroke="var(--ink)" stroke-width="1.8" stroke-linecap="round" opacity=".85"/></svg>',
+  banner: '<svg viewBox="0 0 44 24"><path d="M3 4h38l-3 8 3 8H3l3-8z" fill="currentColor" opacity=".42"/><path d="M14 10h16M17 14h10" stroke="var(--ink)" stroke-width="1.8" stroke-linecap="round" opacity=".85"/></svg>',
+  underline: '<svg viewBox="0 0 44 24"><path d="M13 9h18M16 13h12" stroke="var(--ink)" stroke-width="2" stroke-linecap="round" opacity=".85"/><rect x="7" y="18" width="30" height="2.8" rx="1.4" fill="currentColor"/></svg>'
+};
+const CAPTION_PRESETS = {
+  classic: { shape: 'rounded', text_size: 4.5, text_color: '#ffffff', text_x: 50, text_y: 87, box_w: 72, box_h: 14, box_color: '#000000', box_opacity: 55, animation: 'none' },
+  clean: { shape: 'none', text_size: 4.5, text_color: '#ffffff', text_x: 50, text_y: 88, box_w: 72, box_h: 14, box_color: '#000000', box_opacity: 0, animation: 'none' },
+  bold: { shape: 'pill', text_size: 5.5, text_color: '#ffffff', text_x: 50, text_y: 85, box_w: 64, box_h: 13, box_color: '#ff8a00', box_opacity: 95, animation: 'zoomin' },
+  compact: { shape: 'pill', text_size: 3.8, text_color: '#ffffff', text_x: 50, text_y: 91, box_w: 46, box_h: 9, box_color: '#000000', box_opacity: 70, animation: 'fade' },
+  top: { shape: 'banner', text_size: 4.8, text_color: '#ffffff', text_x: 50, text_y: 12, box_w: 66, box_h: 13, box_color: '#b3261e', box_opacity: 90, animation: 'slideup' },
+  karaoke: { shape: 'bubble', text_size: 5.2, text_color: '#ffe45c', text_x: 50, text_y: 84, box_w: 68, box_h: 14, box_color: '#3b1d8f', box_opacity: 88, animation: 'zoomin' }
+};
+const DEFAULT_CAPTION_STYLE = Object.freeze({ preset: 'classic', ...CAPTION_PRESETS.classic });
+
+function clampNumber(value, min, max, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
+function normalizeHexColor(value, fallback = '#000000') {
+  return /^#[0-9a-fA-F]{6}$/.test(value || '') ? value : fallback;
+}
+
+function hexToRgba(hex, alpha) {
+  const safe = normalizeHexColor(hex).slice(1);
+  const r = parseInt(safe.slice(0, 2), 16), g = parseInt(safe.slice(2, 4), 16), b = parseInt(safe.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+}
+
+function normalizeCaptionStyle(style) {
+  const src = style && typeof style === 'object' ? style : {};
+  const shape = TEXT_SHAPES.includes(src.shape) ? src.shape : (src.text_box === false ? 'none' : DEFAULT_CAPTION_STYLE.shape);
+  const animations = ['none', 'fade', 'zoomin', 'slideup', 'wipedown'];
+  return {
+    preset: src.preset === 'custom' || CAPTION_PRESETS[src.preset] ? src.preset : (Object.keys(src).length ? 'custom' : DEFAULT_CAPTION_STYLE.preset),
+    shape,
+    text_size: clampNumber(src.text_size, 1, 30, DEFAULT_CAPTION_STYLE.text_size),
+    text_color: normalizeHexColor(src.text_color, DEFAULT_CAPTION_STYLE.text_color),
+    text_x: clampNumber(src.text_x, 0, 100, DEFAULT_CAPTION_STYLE.text_x),
+    text_y: clampNumber(src.text_y, 0, 100, DEFAULT_CAPTION_STYLE.text_y),
+    box_w: clampNumber(src.box_w, 5, 100, DEFAULT_CAPTION_STYLE.box_w),
+    box_h: clampNumber(src.box_h, 4, 100, DEFAULT_CAPTION_STYLE.box_h),
+    box_color: normalizeHexColor(src.box_color, DEFAULT_CAPTION_STYLE.box_color),
+    box_opacity: clampNumber(src.box_opacity, 0, 100, DEFAULT_CAPTION_STYLE.box_opacity),
+    animation: animations.includes(src.animation) ? src.animation : DEFAULT_CAPTION_STYLE.animation
+  };
+}
+
+function normalizeTextClip(c) {
+  if (!c || c.kind !== 'text') return c;
+  if (!TEXT_SHAPES.includes(c.text_shape)) c.text_shape = c.text_box === false ? 'none' : 'rounded';
+  c.text_w = clampNumber(c.text_w, 5, 100, 70);
+  c.text_h = clampNumber(c.text_h, 4, 100, 14);
+  c.text_bg = normalizeHexColor(c.text_bg, '#000000');
+  c.text_bg_opacity = clampNumber(c.text_bg_opacity, 0, 100, 55);
+  c.text_x = clampNumber(c.text_x, -100, 200, 50);
+  c.text_y = clampNumber(c.text_y, -100, 200, 85);
+  c.text_box = c.text_shape !== 'none';
+  return c;
+}
+
+function shapeRadiusPx(shape, fontPx, boxW, boxH) {
+  const limit = Math.min(boxW / 2, boxH / 2);
+  if (shape === 'rounded') return Math.min(boxH * 0.28, fontPx * 0.45, limit);
+  if (shape === 'outline') return Math.min(boxH * 0.24, fontPx * 0.38, limit);
+  if (shape === 'shadow') return Math.min(boxH * 0.28, fontPx * 0.45, limit);
+  if (shape === 'bubble') return Math.min(boxH * 0.32, fontPx * 0.5, limit);
+  return 0;
+}
+
+function applyCaptionShapeVars(el, shape, color, opacity, fontPx, boxW, boxH) {
+  const alpha = Math.max(0, Math.min(1, opacity / 100));
+  el.style.setProperty('--cap-font', fontPx + 'px');
+  el.style.setProperty('--cap-bg', hexToRgba(color, alpha));
+  el.style.setProperty('--cap-shadow-bg', hexToRgba(color, alpha * 0.35));
+  el.style.setProperty('--cap-radius', shapeRadiusPx(shape, fontPx, boxW, boxH) + 'px');
+  el.style.setProperty('--cap-border', Math.max(1.5, fontPx * 0.07) + 'px');
+}
 
 const TRACK_HDR_W = 120;
 const ROOM_FROM_URL = new URLSearchParams(location.search).get('room');
@@ -95,6 +189,7 @@ const P = {
   activeDrawer: 'media',
   activeTab: 'transform',
   motionEditId: null,
+  captionStyle: normalizeCaptionStyle(),
   room: ROOM_FROM_URL ? ROOM_FROM_URL.toLowerCase() : null,
   rev: 0
 };
@@ -121,7 +216,7 @@ for (const g in SL) {
   for (const [id, lbl, mn, mx, df, u, st] of SL[g]) {
     const el = document.createElement('label');
     el.innerHTML = `${lbl} <b id="${id}v"></b><input type="range" id="${id}" min="${mn}" max="${mx}" value="${df}" step="${st || 1}">`;
-    $('g-' + g).prepend(el);
+    $('g-' + g).append(el);
   }
 }
 
@@ -191,7 +286,8 @@ function snapshot() {
     clips: P.clips,
     selId: P.selId,
     nextTrackId: P.nextTrackId,
-    nextClipId: P.nextClipId
+    nextClipId: P.nextClipId,
+    captionStyle: P.captionStyle
   });
 }
 
@@ -213,6 +309,8 @@ function restoreSnap(str) {
   P.selId = s.selId;
   P.nextTrackId = s.nextTrackId;
   P.nextClipId = s.nextClipId;
+  P.captionStyle = normalizeCaptionStyle(s.captionStyle);
+  syncCaptionPanel();
   P.cropMode = false;
   P.frameResizeMode = false;
   P.frameViewScale = null;
@@ -288,10 +386,12 @@ function makeClip(opts) {
     trans_in: 'none', trans_in_dur: 0.6, trans_out: 'none', trans_out_dur: 0.6,
     custom_motion: null,
     speed: 1, volume: 100, mute: false,
-    text: 'Title text', text_size: 6, text_color: '#ffffff', text_x: 50, text_y: 85, text_box: true,
+    text: 'Title text', text_size: 6, text_color: '#ffffff', text_x: 50, text_y: 85,
+    text_w: 70, text_h: 14, text_box: true, text_shape: 'rounded', text_bg: '#000000', text_bg_opacity: 55,
     ...opts
   };
   if (clip.custom_motion) clip.custom_motion = JSON.parse(JSON.stringify(clip.custom_motion));
+  if (clip.kind === 'text') normalizeTextClip(clip);
   return clip;
 }
 
@@ -338,10 +438,10 @@ function addTextClip(preset = 'lower', target = null) {
   if (P.tracks.length < 2) addTrack(false);
   const trackId = target?.trackId ?? P.tracks[P.tracks.length - 1].id;
   const presets = {
-    title: { text: 'Main Title', text_size: 9, text_x: 50, text_y: 48, text_box: false },
-    lower: { text: 'Lower Third Caption', text_size: 5.5, text_x: 50, text_y: 85, text_box: true },
-    tag: { text: '@cutroom', text_size: 4, text_x: 14, text_y: 10, text_box: true },
-    plain: { text: 'Subtitle line', text_size: 5, text_x: 50, text_y: 88, text_box: false }
+    title: { text: 'Main Title', text_size: 9, text_x: 50, text_y: 48, text_shape: 'none', text_box: false, text_w: 76, text_h: 18, text_bg_opacity: 55 },
+    lower: { text: 'Lower Third Caption', text_size: 5.5, text_x: 50, text_y: 85, text_shape: 'rounded', text_box: true, text_w: 66, text_h: 13, text_bg: '#000000', text_bg_opacity: 55 },
+    tag: { text: '@cutroom', text_size: 4, text_x: 14, text_y: 10, text_shape: 'pill', text_box: true, text_w: 30, text_h: 9, text_bg: '#000000', text_bg_opacity: 55 },
+    plain: { text: 'Subtitle line', text_size: 5, text_x: 50, text_y: 88, text_shape: 'none', text_box: false, text_w: 72, text_h: 14, text_bg_opacity: 55 }
   };
   const cfg = presets[preset] || presets.lower;
   const c = makeClip({
@@ -377,35 +477,264 @@ function parseSrt(text) {
   }).filter(Boolean);
 }
 
+function isCaptionClip(c) {
+  return c?.kind === 'text' && (c.caption === true || /^Caption\b/.test(c.name || ''));
+}
+
+function applyCaptionStyleToClip(c, style) {
+  c.text_size = style.text_size;
+  c.text_color = style.text_color;
+  c.text_x = style.text_x;
+  c.text_y = style.text_y;
+  c.text_w = style.box_w;
+  c.text_h = style.box_h;
+  c.text_bg = style.box_color;
+  c.text_bg_opacity = style.box_opacity;
+  c.text_shape = style.shape;
+  c.text_box = style.shape !== 'none';
+  if (style.animation && style.animation !== 'none') {
+    c.trans_in = style.animation;
+    c.trans_out = style.animation;
+    c.trans_in_dur = 0.22;
+    c.trans_out_dur = 0.18;
+  } else {
+    c.trans_in = 'none';
+    c.trans_out = 'none';
+  }
+}
+
+function captionClips() {
+  return P.clips.filter(isCaptionClip);
+}
+
+function captionStyleFromClip(c) {
+  normalizeTextClip(c);
+  const animations = ['none', 'fade', 'zoomin', 'slideup', 'wipedown'];
+  const anim = animations.includes(c.trans_in) ? c.trans_in : 'none';
+  return normalizeCaptionStyle({
+    preset: 'custom',
+    shape: c.text_shape,
+    text_size: c.text_size,
+    text_color: c.text_color,
+    text_x: c.text_x,
+    text_y: c.text_y,
+    box_w: c.text_w,
+    box_h: c.text_h,
+    box_color: c.text_bg,
+    box_opacity: c.text_bg_opacity,
+    animation: anim
+  });
+}
+
+function updateCaptionCount() {
+  const count = captionClips().length;
+  const el = $('captionCount');
+  if (el) el.textContent = `${count} caption${count === 1 ? '' : 's'}`;
+  const note = $('captionApplyNote');
+  if (note) {
+    note.textContent = count
+      ? `Changes update all ${count} caption${count === 1 ? '' : 's'} on the timeline, plus new imports. Select one caption to fine-tune only that box in the Text inspector.`
+      : 'Changes are saved as the style for captions imported next. Import an SRT file to add captions.';
+  }
+}
+
+function buildShapePickers() {
+  if ($('captionShapePicker')?.childElementCount) return;
+  const cards = TEXT_SHAPES.map(shape =>
+    `<button type="button" class="shape-card" data-shape="${shape}" title="${TEXT_SHAPE_LABELS[shape]}">` +
+    `<span class="shape-swatch">${SHAPE_ICONS[shape]}</span><span>${TEXT_SHAPE_LABELS[shape]}</span></button>`
+  ).join('');
+  const drawer = $('captionShapePicker');
+  const insp = $('inspShapePicker');
+  if (drawer) drawer.innerHTML = cards;
+  if (insp) insp.innerHTML = cards;
+}
+
+function formatPct(value) {
+  const n = Math.round((+value || 0) * 10) / 10;
+  return `${Number.isInteger(n) ? n : n.toFixed(1)}%`;
+}
+
+function syncCaptionPreview() {
+  const s = P.captionStyle;
+  const box = $('captionPreviewBox'), shapeEl = $('captionPreviewShape'), textEl = $('captionPreviewText');
+  if (!box || !shapeEl || !textEl) return;
+  const host = box.parentElement;
+  const availW = host?.clientWidth || 220;
+  const rawFont = Math.max(10, Math.min(18, s.text_size * 2.6));
+  const boxW = Math.round(availW * Math.min(0.92, Math.max(0.3, s.box_w / 100 * 0.94)));
+  const boxH = Math.max(22, Math.min(52, s.box_h * 2.7));
+  const fitFont = Math.max(9, boxW * 0.76 / 8.2);
+  const fontPx = Math.max(9, Math.min(rawFont, fitFont));
+  box.style.width = boxW + 'px';
+  box.style.height = boxH + 'px';
+  shapeEl.className = `cap-shape shape-${s.shape}`;
+  textEl.style.color = s.text_color;
+  textEl.style.fontSize = fontPx + 'px';
+  applyCaptionShapeVars(box, s.shape, s.box_color, s.box_opacity, fontPx, boxW, boxH);
+}
+
+function syncCaptionPanel() {
+  P.captionStyle = normalizeCaptionStyle(P.captionStyle);
+  const s = P.captionStyle;
+  $('captionStyle').value = s.preset;
+  document.querySelectorAll('#captionShapePicker .shape-card').forEach(b => b.classList.toggle('active', b.dataset.shape === s.shape));
+  $('captionColor').value = s.text_color;
+  $('captionBoxColor').value = s.box_color;
+  $('captionSize').value = s.text_size;
+  $('captionX').value = s.text_x;
+  $('captionY').value = s.text_y;
+  $('captionBoxW').value = s.box_w;
+  $('captionBoxH').value = s.box_h;
+  $('captionBoxOpacity').value = s.box_opacity;
+  $('captionAnimation').value = s.animation;
+  $('captionSizeVal').textContent = formatPct(s.text_size);
+  $('captionXVal').textContent = formatPct(s.text_x);
+  $('captionYVal').textContent = formatPct(s.text_y);
+  $('captionBoxWVal').textContent = formatPct(s.box_w);
+  $('captionBoxHVal').textContent = formatPct(s.box_h);
+  $('captionBoxOpacityVal').textContent = formatPct(s.box_opacity);
+  syncCaptionPreview();
+  updateCaptionCount();
+}
+
+function readCaptionPanel() {
+  const shape = document.querySelector('#captionShapePicker .shape-card.active')?.dataset.shape || P.captionStyle.shape;
+  return normalizeCaptionStyle({
+    preset: $('captionStyle').value,
+    shape,
+    text_size: +$('captionSize').value,
+    text_color: $('captionColor').value,
+    text_x: +$('captionX').value,
+    text_y: +$('captionY').value,
+    box_w: +$('captionBoxW').value,
+    box_h: +$('captionBoxH').value,
+    box_color: $('captionBoxColor').value,
+    box_opacity: +$('captionBoxOpacity').value,
+    animation: $('captionAnimation').value
+  });
+}
+
+let captionStyleUndoSnap = null;
+function beginCaptionStyleEdit() {
+  if (!captionStyleUndoSnap) captionStyleUndoSnap = snapshot();
+}
+function commitCaptionStyleEdit() {
+  if (!captionStyleUndoSnap) return;
+  pushUndo(captionStyleUndoSnap);
+  captionStyleUndoSnap = null;
+}
+
+function applyCaptionStyleToAllClips() {
+  const style = P.captionStyle;
+  const clips = captionClips();
+  for (const c of clips) {
+    applyCaptionStyleToClip(c, style);
+    if (mediaPool.has(c.id)) updateLayerGeometry(c);
+  }
+  if (clips.length) {
+    renderTimeline();
+    updateStageAt(P.playhead);
+  }
+  const sel = getClip(P.selId);
+  if (sel && sel.kind === 'text') syncInspector();
+  updateCaptionCount();
+  scheduleSave();
+}
+
+function updateCaptionStyleFromPanel(markCustom = true) {
+  beginCaptionStyleEdit();
+  const style = readCaptionPanel();
+  if (markCustom) {
+    style.preset = 'custom';
+    $('captionStyle').value = 'custom';
+  }
+  P.captionStyle = style;
+  applyCaptionStyleToAllClips();
+  syncCaptionPreview();
+}
+
+function applyCaptionPanelValuesToAll(style, message) {
+  beginCaptionStyleEdit();
+  P.captionStyle = normalizeCaptionStyle(style);
+  syncCaptionPanel();
+  applyCaptionStyleToAllClips();
+  commitCaptionStyleEdit();
+  if (message) msg(message);
+}
+
+function initCaptionPanelBindings() {
+  buildShapePickers();
+  $('captionStyle').addEventListener('change', () => {
+    const name = $('captionStyle').value;
+    if (CAPTION_PRESETS[name]) {
+      beginCaptionStyleEdit();
+      const n = captionClips().length;
+      P.captionStyle = normalizeCaptionStyle({ preset: name, ...CAPTION_PRESETS[name] });
+      syncCaptionPanel();
+      applyCaptionStyleToAllClips();
+      commitCaptionStyleEdit();
+      msg(n ? `Applied ${TEXT_SHAPE_LABELS[P.captionStyle.shape]} preset to ${n} caption${n === 1 ? '' : 's'}.` : 'Caption preset saved for next import.');
+    } else {
+      beginCaptionStyleEdit();
+      P.captionStyle = { ...P.captionStyle, preset: 'custom' };
+      commitCaptionStyleEdit();
+    }
+  });
+  document.querySelectorAll('#captionShapePicker .shape-card').forEach(btn => {
+    btn.addEventListener('click', () => {
+      beginCaptionStyleEdit();
+      document.querySelectorAll('#captionShapePicker .shape-card').forEach(b => b.classList.toggle('active', b === btn));
+      const style = readCaptionPanel();
+      style.preset = 'custom';
+      $('captionStyle').value = 'custom';
+      P.captionStyle = style;
+      applyCaptionStyleToAllClips();
+      syncCaptionPreview();
+      commitCaptionStyleEdit();
+      const n = captionClips().length;
+      msg(`Caption shape: ${TEXT_SHAPE_LABELS[style.shape]}${n ? ` · updated ${n} caption${n === 1 ? '' : 's'}` : ''}.`);
+    });
+  });
+  ['captionSize', 'captionX', 'captionY', 'captionBoxW', 'captionBoxH', 'captionBoxOpacity'].forEach(id => {
+    const el = $(id);
+    el.addEventListener('input', () => updateCaptionStyleFromPanel(true));
+    el.addEventListener('change', commitCaptionStyleEdit);
+  });
+  ['captionColor', 'captionBoxColor'].forEach(id => {
+    const el = $(id);
+    el.addEventListener('input', () => updateCaptionStyleFromPanel(true));
+    el.addEventListener('change', commitCaptionStyleEdit);
+  });
+  $('captionAnimation').addEventListener('change', () => {
+    updateCaptionStyleFromPanel(true);
+    commitCaptionStyleEdit();
+  });
+  syncCaptionPanel();
+}
+
 async function importSrt(file) {
   const cues = parseSrt(await file.text());
   if (!cues.length) { msg('No valid subtitle cues found in this SRT file.'); return; }
   const prev = snapshot();
   if (P.tracks.length < 2) addTrack(false);
   const trackId = P.tracks[P.tracks.length - 1].id;
-  const style = $('captionStyle').value;
-  const presets = {
-    classic: { text_size: 4.5, text_y: 87, text_box: true, text_color: '#ffffff' },
-    clean: { text_size: 4.5, text_y: 88, text_box: false, text_color: '#ffffff' },
-    bold: { text_size: 5.4, text_y: 84, text_box: true, text_color: '#ffe082' },
-    compact: { text_size: 3.8, text_y: 90, text_box: true, text_color: '#ffffff' }
-  };
-  const advanced = {
-    size: +$('captionSize').value, color: $('captionColor').value,
-    y: +$('captionY').value, box: $('captionBox').checked
-  };
-  const animation = $('captionAnimation').value;
-  cues.forEach((cue, i) => P.clips.push(makeClip({
-    kind: 'text', name: `Caption ${i + 1}`, trackId, at: snapProjectTime(cue.start),
-    duration: Math.max(frameDuration(), snapProjectTime(cue.end - cue.start)),
-    text: cue.text, text_x: 50, ...presets[style],
-    text_size: advanced.size, text_color: advanced.color, text_y: advanced.y, text_box: advanced.box,
-    trans_in: animation, trans_out: animation, trans_in_dur: 0.22, trans_out_dur: 0.18
-  })));
+  const style = normalizeCaptionStyle(P.captionStyle);
+  cues.forEach((cue, i) => {
+    const clip = makeClip({
+      kind: 'text', name: `Caption ${i + 1}`, caption: true, trackId,
+      at: snapProjectTime(cue.start),
+      duration: Math.max(frameDuration(), snapProjectTime(cue.end - cue.start)),
+      text: cue.text
+    });
+    applyCaptionStyleToClip(clip, style);
+    P.clips.push(clip);
+  });
   pushUndo(prev);
-  P.activeDrawer = 'captions';
   P.selId = P.clips[P.clips.length - cues.length].id;
   renderAll();
+  openDrawer('captions');
+  syncInspector();
   msg(`Imported ${cues.length} captions from ${file.name}.`);
 }
 
@@ -451,18 +780,24 @@ function updateToolbarButtons() {
 }
 
 // Rail & Drawer
+function openDrawer(name) {
+  const drawer = $('drawer');
+  P.activeDrawer = name;
+  drawer.classList.remove('collapsed');
+  document.querySelectorAll('.rail-btn').forEach(b => b.classList.toggle('active', b.dataset.drawer === name));
+  document.querySelectorAll('.drawer-pane').forEach(p => p.hidden = p.dataset.pane !== name);
+  setTimeout(renderStageLayers, 10);
+  if (name === 'captions') setTimeout(syncCaptionPreview, 10);
+}
+
 function setDrawer(name) {
   const drawer = $('drawer');
   if (P.activeDrawer === name && !drawer.classList.contains('collapsed')) {
     drawer.classList.add('collapsed');
     document.querySelectorAll('.rail-btn').forEach(b => b.classList.remove('active'));
   } else {
-    P.activeDrawer = name;
-    drawer.classList.remove('collapsed');
-    document.querySelectorAll('.rail-btn').forEach(b => b.classList.toggle('active', b.dataset.drawer === name));
-    document.querySelectorAll('.drawer-pane').forEach(p => p.hidden = p.dataset.pane !== name);
+    openDrawer(name);
   }
-  setTimeout(renderStageLayers, 10);
 }
 
 document.querySelectorAll('.rail-btn').forEach(btn => {
@@ -774,7 +1109,7 @@ function syncStageMediaPool() {
     const layer = document.createElement('div');
     layer.className = 'layer';
     layer.dataset.cid = c.id;
-    let el = null;
+    let el = null, textEl = null, bgEl = null;
     if (c.kind === 'video') {
       layer.innerHTML = '<div class="layer-clip"><div class="layer-rot"><div class="layer-frame"></div></div><div class="layer-fx-vignette"></div><div class="layer-fx-grain"></div><div class="layer-fadeblack"></div></div>';
       el = document.createElement('video');
@@ -793,13 +1128,21 @@ function syncStageMediaPool() {
       layer.querySelector('.layer-frame').appendChild(el);
     } else if (c.kind === 'text') {
       layer.classList.add('layer-text');
-      const inner = document.createElement('div');
-      inner.className = 'layer-text-inner';
-      layer.appendChild(inner);
-      el = inner;
+      normalizeTextClip(c);
+      const box = document.createElement('div');
+      box.className = 'caption-box';
+      const bg = document.createElement('div');
+      bg.className = 'cap-shape shape-none';
+      const txt = document.createElement('div');
+      txt.className = 'caption-text';
+      box.append(bg, txt);
+      layer.appendChild(box);
+      el = box;
+      textEl = txt;
+      bgEl = bg;
     }
     attachStageLayerEvents(layer, c.id);
-    mediaPool.set(c.id, { el, layerEl: layer, kind: c.kind });
+    mediaPool.set(c.id, { el, layerEl: layer, kind: c.kind, textEl, bgEl });
   }
 }
 
@@ -1078,17 +1421,46 @@ function updateLayerGeometry(c) {
   layer.querySelectorAll('.handle, .crop-box').forEach(n => n.remove());
 
   if (c.kind === 'text') {
-    const inner = entry.el;
+    normalizeTextClip(c);
+    const box = entry.el;
+    const textEl = entry.textEl || box.querySelector('.caption-text');
+    const bgEl = entry.bgEl || box.querySelector('.cap-shape');
+    const canvasW = $('canvas').clientWidth || 640;
     const ch = $('canvas').clientHeight || 360;
-    inner.textContent = c.text || ' ';
-    inner.style.left = c.text_x + '%';
-    inner.style.top = c.text_y + '%';
-    inner.style.color = c.text_color;
-    inner.style.fontSize = Math.max(10, ch * c.text_size / 100) + 'px';
-    inner.style.padding = c.text_box ? '4px 10px' : '0';
-    inner.style.borderRadius = '4px';
-    inner.style.background = c.text_box ? 'rgba(0,0,0,0.55)' : 'transparent';
-    inner.style.outline = isSel ? '2px solid var(--acc)' : 'none';
+    const fontPx = Math.max(10, ch * c.text_size / 100);
+    const boxW = Math.max(8, canvasW * c.text_w / 100);
+    const boxH = Math.max(8, ch * c.text_h / 100);
+    const shape = c.text_shape || 'none';
+    Object.assign(box.style, {
+      left: c.text_x + '%',
+      top: c.text_y + '%',
+      width: c.text_w + '%',
+      height: c.text_h + '%'
+    });
+    box.classList.toggle('selected', isSel);
+    box.querySelectorAll('.caption-handle, .caption-move-grip').forEach(n => n.remove());
+    applyCaptionShapeVars(box, shape, c.text_bg, c.text_bg_opacity, fontPx, boxW, boxH);
+    if (bgEl) bgEl.className = `cap-shape shape-${shape}`;
+    if (textEl) {
+      textEl.textContent = c.text || ' ';
+      textEl.style.color = c.text_color;
+      textEl.style.fontSize = fontPx + 'px';
+    }
+    if (isSel) {
+      for (const h of ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']) {
+        const hd = document.createElement('div');
+        hd.className = 'caption-handle ' + h;
+        hd.dataset.captionHandle = h;
+        hd.title = h.length === 2 ? 'Resize box' : (h === 'n' || h === 's' ? 'Resize height' : 'Resize width');
+        box.appendChild(hd);
+      }
+      const grip = document.createElement('div');
+      grip.className = 'caption-move-grip';
+      grip.dataset.captionMove = '1';
+      grip.title = 'Drag to move caption';
+      grip.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20"/><path d="M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></svg>';
+      box.appendChild(grip);
+    }
     return;
   }
 
@@ -1315,6 +1687,37 @@ function attachStageLayerEvents(layer, cid) {
     const startX = e.clientX, startY = e.clientY;
 
     if (c.kind === 'text') {
+      e.preventDefault();
+      const handle = e.target.closest?.('.caption-handle')?.dataset.captionHandle || null;
+      if (handle) {
+        const sw = c.text_w, sh = c.text_h, scx = c.text_x, scy = c.text_y;
+        const minW = 10, maxW = 100, minH = 4, maxH = 60;
+        const onMove = ev => {
+          const dx = (ev.clientX - startX) / Math.max(10, canvasRect.width) * 100;
+          const dy = (ev.clientY - startY) / Math.max(10, canvasRect.height) * 100;
+          let left = scx - sw / 2, right = scx + sw / 2;
+          let top = scy - sh / 2, bottom = scy + sh / 2;
+          if (handle.includes('e')) right = Math.max(left + minW, Math.min(left + maxW, right + dx));
+          if (handle.includes('w')) left = Math.min(right - minW, Math.max(right - maxW, left + dx));
+          if (handle.includes('s')) bottom = Math.max(top + minH, Math.min(top + maxH, bottom + dy));
+          if (handle.includes('n')) top = Math.min(bottom - minH, Math.max(bottom - maxH, top + dy));
+          const nw = right - left, nh = bottom - top;
+          c.text_w = Math.round(nw * 2) / 2;
+          c.text_h = Math.round(nh * 2) / 2;
+          c.text_x = Math.round(((left + right) / 2) * 2) / 2;
+          c.text_y = Math.round(((top + bottom) / 2) * 2) / 2;
+          updateLayerGeometry(c);
+          syncInspector();
+        };
+        const onUp = () => {
+          pushUndo(prev);
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        return;
+      }
       const sx = c.text_x, sy = c.text_y;
       const onMove = ev => {
         let nx = Math.max(0, Math.min(100, sx + (ev.clientX - startX) / canvasRect.width * 100));
@@ -1840,7 +2243,12 @@ function syncInspector() {
   $('cOut').step = frameDuration(sourceFrameRate(c)).toFixed(6);
 
   $('tx').value = c.text; $('tco').value = c.text_color;
-  $('tsz').value = c.text_size; $('tpx').value = c.text_x; $('tpy').value = c.text_y; $('tbg').checked = c.text_box;
+  if (isTxt) normalizeTextClip(c);
+  $('tbco').value = c.text_bg || '#000000';
+  $('tsz').value = c.text_size; $('tpx').value = c.text_x; $('tpy').value = c.text_y;
+  $('twd').value = c.text_w ?? 70; $('tht').value = c.text_h ?? 14; $('tbo').value = c.text_bg_opacity ?? 55;
+  const capShape = c.text_shape || (c.text_box === false ? 'none' : 'rounded');
+  document.querySelectorAll('#inspShapePicker .shape-card').forEach(b => b.classList.toggle('active', b.dataset.shape === capShape));
 
   for (const g in SL) {
     for (const [id, , , , , u] of SL[g]) {
@@ -1874,7 +2282,11 @@ function applyInspectorToClip() {
     c.out_time = Math.max(c.in_time + srcFrame, Math.min(mx, snapSourceTime(c, +$('cOut').value || mx)));
   }
   c.text = $('tx').value; c.text_color = $('tco').value;
-  c.text_size = +$('tsz').value; c.text_x = +$('tpx').value; c.text_y = +$('tpy').value; c.text_box = $('tbg').checked;
+  const activeShape = document.querySelector('#inspShapePicker .shape-card.active')?.dataset.shape || c.text_shape || 'rounded';
+  c.text_shape = activeShape; c.text_box = activeShape !== 'none';
+  c.text_bg = $('tbco').value; c.text_bg_opacity = +$('tbo').value;
+  c.text_size = +$('tsz').value; c.text_x = +$('tpx').value; c.text_y = +$('tpy').value;
+  c.text_w = +$('twd').value; c.text_h = +$('tht').value;
 
   syncInspector();
   updateLayerGeometry(c);
@@ -1910,6 +2322,20 @@ document.querySelectorAll('[data-layout]').forEach(btn => {
 
 document.querySelectorAll('[data-txt-preset]').forEach(btn => {
   btn.onclick = () => addTextClip(btn.dataset.txtPreset);
+});
+
+buildShapePickers();
+
+document.querySelectorAll('#inspShapePicker .shape-card').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const c = getClip(P.selId);
+    if (!c || c.kind !== 'text') return;
+    const before = snapshot();
+    document.querySelectorAll('#inspShapePicker .shape-card').forEach(b => b.classList.toggle('active', b === btn));
+    applyInspectorToClip();
+    pushUndo(before);
+    msg(`Caption shape: ${TEXT_SHAPE_LABELS[btn.dataset.shape]}.`);
+  });
 });
 
 document.querySelectorAll('[data-fx-look]').forEach(btn => {
@@ -2052,9 +2478,6 @@ $('srtFile').addEventListener('change', async e => {
   if (file) await importSrt(file);
   e.target.value = '';
 });
-for (const [id, valId, suffix] of [['captionSize','captionSizeVal','%'], ['captionY','captionYVal','%']]) {
-  $(id).addEventListener('input', () => { $(valId).textContent = `${$(id).value}${suffix}`; });
-}
 $('addTextTlBtn').onclick = () => addTextClip('lower');
 $('tlZoom').oninput = e => { P.pxPerSec = +e.target.value; renderTimeline(); };
 $('snapBtn').onclick = () => {
@@ -2204,6 +2627,7 @@ function renderAll() {
   syncInspector();
   updateToolbarButtons();
   updateHistoryButtons();
+  updateCaptionCount();
 }
 
 // --- Shared rooms: autosave + live sync ---
@@ -2223,6 +2647,7 @@ function projectState(p) {
     nextTrackId: p?.nextTrackId || 1,
     nextClipId: p?.nextClipId || 1,
     frameRate: normalizeFrameRate(p?.frameRate || p?.frame_rate || legacyRate),
+    captionStyle: normalizeCaptionStyle(p?.captionStyle),
     canvas: {
       width: (p?.canvas?.width ?? 0) | 0,
       height: (p?.canvas?.height ?? 0) | 0,
@@ -2239,6 +2664,7 @@ function collectProject() {
     clips: P.clips,
     nextTrackId: P.nextTrackId,
     nextClipId: P.nextClipId,
+    captionStyle: P.captionStyle,
     canvas: {
       width: +$('width').value | 0,
       height: +$('height').value | 0,
@@ -2283,6 +2709,7 @@ function mergeProjects(base, local, remote) {
     nextTrackId: Math.max(local.nextTrackId || 0, remote.nextTrackId || 0),
     nextClipId: Math.max(local.nextClipId || 0, remote.nextClipId || 0),
     frameRate: sameJson(local.frameRate, base.frameRate) ? remote.frameRate : local.frameRate,
+    captionStyle: sameJson(local.captionStyle, base.captionStyle) ? remote.captionStyle : local.captionStyle,
     canvas: sameJson(local.canvas, base.canvas) ? remote.canvas : local.canvas
   };
 }
@@ -2311,7 +2738,11 @@ function applyProject(proj) {
   P.frameRate = normalizeFrameRate(proj.frameRate || proj.frame_rate || (Number.isInteger(proj.fps) ? { num: proj.fps, den: 1 } : DEFAULT_FRAME_RATE));
   $('frameRate').value = `${P.frameRate.num}/${P.frameRate.den}`;
   P.tracks = (proj.tracks && proj.tracks.length) ? proj.tracks.map(t => ({ ...t })) : defaultTracks();
-  P.clips = (proj.clips || []).map(c => ({ ...c }));
+  P.clips = (proj.clips || []).map(c => normalizeTextClip({ ...c }));
+  const firstCaption = P.clips.find(isCaptionClip);
+  P.captionStyle = proj.captionStyle
+    ? normalizeCaptionStyle(proj.captionStyle)
+    : (firstCaption ? captionStyleFromClip(firstCaption) : normalizeCaptionStyle());
   P.nextTrackId = Math.max(proj.nextTrackId || 3, ...P.tracks.map(t => +t.id || 0), 3);
   P.nextClipId = Math.max(proj.nextClipId || 1, 1);
   const cv = proj.canvas || {};
@@ -2329,6 +2760,7 @@ function applyProject(proj) {
   updateHistoryButtons();
   for (const a of P.assets) if (a.kind === 'video' && !a.thumb) generateVideoThumb(a);
   syncRatioPills();
+  syncCaptionPanel();
   updateRoomUI();
 }
 
@@ -2663,7 +3095,9 @@ $('export').onclick = async () => {
       custom_motion: c.custom_motion,
       speed: c.speed, volume: c.volume, mute: c.mute,
       text: c.text, text_size: c.text_size, text_color: c.text_color,
-      text_x: c.text_x, text_y: c.text_y, text_box: c.text_box
+      text_x: c.text_x, text_y: c.text_y, text_box: c.text_box,
+      text_w: c.text_w, text_h: c.text_h, text_shape: c.text_shape,
+      text_bg: c.text_bg, text_bg_opacity: c.text_bg_opacity
     }))
   };
 
@@ -2947,5 +3381,6 @@ $('libraryRefresh').onclick = refreshLibrary;
 $('libraryClose').onclick = () => libraryDialog.close();
 libraryDialog.addEventListener('click', e => { if (e.target === libraryDialog) libraryDialog.close(); });
 
+initCaptionPanelBindings();
 renderTimeline();
 initRoom();
